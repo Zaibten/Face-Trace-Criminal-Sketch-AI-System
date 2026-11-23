@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
-//String uri = 'http://192.168.0.106:7000';
-String uri = 'https://facetraceserver.vercel.app';
+String uri = 'http://192.168.0.109:7000';
+// String uri = 'https://facetraceserver.vercel.app';
 
 class GlobalVariables {
   // COLORS

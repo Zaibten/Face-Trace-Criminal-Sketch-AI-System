@@ -1,11 +1,13 @@
 // ignore_for_file: prefer_const_literals_to_create_immutables
 
 import 'package:flutter/material.dart';
-import 'package:google_nav_bar/google_nav_bar.dart';
-import 'package:facetrace/constants/global_variables.dart';
 import '../features/CustomModel/AI.dart';
+import '../features/RecordSketches/records_screen.dart';
+import '../features/SaveSkecthes/saved_sketches_screen.dart';
 import '../features/art/screens/saved_arts_screen.dart';
 import '../features/home/screens/home_screen.dart';
+// ↓ the new screens (put them in the same folder as home_screen.dart,
+//   or change these paths to wherever you saved them)
 import '../features/setting/setting.dart';
 
 class BottomBar extends StatefulWidget {
@@ -21,13 +23,26 @@ class _BottomBarState extends State<BottomBar> with TickerProviderStateMixin {
   late AnimationController _animationController;
   late Animation<double> _fadeAnimation;
 
-  // List of screens for bottom navigation
-  final List<Widget> _screens = [
-    const HomeScreen(),
-    const ArtsScreen(),
-    const AIScreen(),
-    const SettingsScreen(),
-  ];
+  // Bumped every time you switch TO Records / Sketches so they reload fresh data
+  // (IndexedStack would otherwise keep showing the data from app start).
+  int _recordsTick = 0;
+  int _sketchesTick = 0;
+
+  // Tab order: 0 Home, 1 Saved, 2 Records, 3 Sketches, 4 AI, 5 Settings
+  List<Widget> get _screens => [
+        const HomeScreen(),
+        const ArtsScreen(),
+        KeyedSubtree(
+          key: ValueKey('records-$_recordsTick'),
+          child: const RecordsScreen(embedded: true),
+        ),
+        KeyedSubtree(
+          key: ValueKey('sketches-$_sketchesTick'),
+          child: const SavedSketchesScreen(embedded: true),
+        ),
+        const AIScreen(),
+        const SettingsScreen(),
+      ];
 
   @override
   void initState() {
@@ -47,6 +62,16 @@ class _BottomBarState extends State<BottomBar> with TickerProviderStateMixin {
   void dispose() {
     _animationController.dispose();
     super.dispose();
+  }
+
+  void _onTabTap(int index) {
+    setState(() {
+      if (index != _selectedIndex) {
+        if (index == 2) _recordsTick++;
+        if (index == 3) _sketchesTick++;
+      }
+      _selectedIndex = index;
+    });
   }
 
   @override
@@ -84,7 +109,8 @@ class _BottomBarState extends State<BottomBar> with TickerProviderStateMixin {
           ),
           child: SafeArea(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12),
+              // slightly tighter than before so 6 tabs fit on small phones
+              padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 12),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: [
@@ -102,12 +128,24 @@ class _BottomBarState extends State<BottomBar> with TickerProviderStateMixin {
                   ),
                   _buildNavItem(
                     index: 2,
+                    icon: Icons.folder_shared_outlined,
+                    label: 'Records',
+                    activeIcon: Icons.folder_shared_rounded,
+                  ),
+                  _buildNavItem(
+                    index: 3,
+                    icon: Icons.history_rounded,
+                    label: 'Sketches',
+                    activeIcon: Icons.history_rounded,
+                  ),
+                  _buildNavItem(
+                    index: 4,
                     icon: Icons.auto_awesome_outlined,
                     label: 'AI',
                     activeIcon: Icons.auto_awesome_rounded,
                   ),
                   _buildNavItem(
-                    index: 3,
+                    index: 5,
                     icon: Icons.settings_outlined,
                     label: 'Settings',
                     activeIcon: Icons.settings_rounded,
@@ -130,16 +168,12 @@ class _BottomBarState extends State<BottomBar> with TickerProviderStateMixin {
     final isSelected = _selectedIndex == index;
 
     return GestureDetector(
-      onTap: () {
-        setState(() {
-          _selectedIndex = index;
-        });
-      },
+      onTap: () => _onTabTap(index),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 300),
         curve: Curves.easeInOutCubic,
         padding: EdgeInsets.symmetric(
-          horizontal: isSelected ? 16 : 12,
+          horizontal: isSelected ? 12 : 8,
           vertical: 10,
         ),
         decoration: BoxDecoration(
@@ -194,12 +228,12 @@ class _BottomBarState extends State<BottomBar> with TickerProviderStateMixin {
                   color: isSelected
                       ? const Color(0xFF4D9FFF)
                       : Colors.grey[500],
-                  size: 24,
+                  size: 22,
                 ),
               ],
             ),
             if (isSelected) ...[
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               TweenAnimationBuilder(
                 duration: const Duration(milliseconds: 300),
                 tween: Tween<double>(begin: 0, end: 1),
@@ -211,11 +245,11 @@ class _BottomBarState extends State<BottomBar> with TickerProviderStateMixin {
                       offset: Offset(10 * (1 - value), 0),
                       child: Text(
                         label,
-                        style: TextStyle(
-                          color: const Color(0xFF4D9FFF),
-                          fontSize: 14,
+                        style: const TextStyle(
+                          color: Color(0xFF4D9FFF),
+                          fontSize: 13,
                           fontWeight: FontWeight.w600,
-                          letterSpacing: 0.5,
+                          letterSpacing: 0.3,
                         ),
                       ),
                     ),

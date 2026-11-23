@@ -1,0 +1,903 @@
+
+// Very 1st script of node js
+console.log('');
+console.log("******* Face Trace Server Side *******");
+console.log('');
+require('dotenv').config();
+
+// Internal Packages
+const express = require('express');
+const mongoose = require('mongoose');
+const axios = require('axios');
+const cloudinary = require('cloudinary').v2;
+const nodemailer = require('nodemailer');
+
+// Routes
+const authRouter = require('./routes/auth.js');
+
+// INIT
+const app = express();
+const PORT = process.env.PORT || 9000;
+const DB = process.env.MONGO_URI;
+
+// Middleware
+app.use(express.json());
+app.use(authRouter);
+
+// CLOUDINARY CONFIGURATION
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
+
+// Helper function to upload base64 to Cloudinary
+async function uploadToCloudinary(base64Image, folder = 'facetrace') {
+  try {
+    const result = await cloudinary.uploader.upload(
+      `data:image/png;base64,${base64Image}`,
+      {
+        folder,
+        transformation: [
+          { quality: 'auto' },
+          { fetch_format: 'auto' }
+        ]
+      }
+    );
+
+    console.log(`✅ Uploaded to Cloudinary: ${result.secure_url}`);
+    return result.secure_url;
+  } catch (error) {
+    console.error('❌ Cloudinary upload error:', error.message);
+    throw new Error('Failed to upload image to Cloudinary');
+  }
+}
+
+// IMAGE GENERATION
+const IMAGE_MODELS = ['gpt-image-1', 'gpt-image-1.5', 'gpt-image-2'];
+
+function mapSize(size) {
+  const map = {
+    '1024x1024': '1024x1024',
+    '1792x1024': '1536x1024',
+    '1024x1792': '1024x1536',
+  };
+  return map[size] || '1024x1024';
+}
+
+async function callImageAPI(prompt, size = '1024x1024', type = 'general') {
+  const OPENAI_KEY = process.env.OPENAI_API_KEY;
+
+  if (!OPENAI_KEY) {
+    throw new Error('OPENAI_API_KEY is not set in .env file');
+  }
+
+  const imageSize = mapSize(size);
+  let lastError;
+
+  for (const model of IMAGE_MODELS) {
+    try {
+      console.log(`\n🎨 Trying model: ${model}`);
+      console.log(`📐 Size: ${imageSize}`);
+      console.log(`📝 Prompt: ${prompt.substring(0, 100)}…`);
+
+      const requestBody = {
+        model,
+        prompt,
+        n: 1,
+        size: imageSize,
+      };
+
+      if (!model.includes('gpt-image')) {
+        requestBody.quality = 'standard';
+      }
+
+      const response = await axios.post(
+        'https://api.openai.com/v1/images/generations',
+        requestBody,
+        {
+          headers: {
+            Authorization: `Bearer ${OPENAI_KEY}`,
+            'Content-Type': 'application/json',
+          },
+          timeout: 120_000,
+        }
+      );
+
+      const item = response.data?.data?.[0];
+
+      if (!item) {
+        throw new Error('Empty data array in OpenAI response');
+      }
+
+      if (item.url) {
+        console.log(`✅ [${model}] Got hosted URL`);
+        return item.url;
+      }
+
+      if (item.b64_json) {
+        const folder = type === 'sketch'
+          ? 'facetrace/sketches'
+          : 'facetrace/general';
+
+        const imageUrl = await uploadToCloudinary(item.b64_json, folder);
+        console.log(`✅ [${model}] Uploaded to Cloudinary → ${imageUrl}`);
+        return imageUrl;
+      }
+
+      throw new Error('Response contained neither url nor b64_json');
+
+    } catch (err) {
+      const status = err.response?.status;
+      const message =
+        err.response?.data?.error?.message || err.message || '';
+
+      console.error(
+        `❌ [${model}] HTTP ${status ?? 'N/A'}: ${message}`
+      );
+
+      if (
+        status === 404 ||
+        message.toLowerCase().includes('does not exist') ||
+        message.toLowerCase().includes('unknown model') ||
+        (
+          status === 400 &&
+          message.toLowerCase().includes('unknown parameter')
+        )
+      ) {
+        lastError = new Error(`${model}: ${message}`);
+        continue;
+      }
+
+      throw err;
+    }
+  }
+
+  throw lastError ||
+    new Error('All image models failed. Check your OpenAI plan and API key.');
+}
+
+// ROUTE 1: General Image Generation
+app.post('/api/generate-image', async (req, res) => {
+  try {
+    console.log('\n📨 POST /api/generate-image');
+
+    const { prompt, size } = req.body;
+
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: 'prompt is required and must be a non-empty string',
+      });
+    }
+
+    if (prompt.trim().length > 4000) {
+      return res.status(400).json({
+        success: false,
+        error: 'prompt must be less than 4000 characters',
+      });
+    }
+
+    const imageUrl = await callImageAPI(
+      prompt.trim(),
+      size,
+      'general'
+    );
+
+    return res.status(200).json({
+      success: true,
+      imageUrl,
+      message: 'Image generated successfully',
+    });
+
+  } catch (err) {
+    console.error('❌ /api/generate-image error:', err.message);
+
+    if (err.code === 'ECONNABORTED') {
+      return res.status(504).json({
+        success: false,
+        error: 'Request to OpenAI timed out. Please try again.',
+      });
+    }
+
+    const status = err.response?.status ?? 500;
+    const errorMsg =
+      err.response?.data?.error?.message ||
+      err.message ||
+      'Internal server error';
+
+    return res.status(status).json({
+      success: false,
+      error: errorMsg,
+    });
+  }
+});
+
+// ROUTE 2: Criminal Sketch Generation
+app.post('/api/generate-sketch', async (req, res) => {
+  try {
+    console.log('\n📨 POST /api/generate-sketch');
+
+    const {
+      attributes = {},
+      description = '',
+      additionalPrompt = ''
+    } = req.body;
+
+    const parts = [
+      'Create a professional police forensic pencil sketch portrait of a criminal suspect for law enforcement use.',
+      'Art style: authentic pencil-on-paper forensic composite sketch,',
+      'black and white with realistic cross-hatching and shading,',
+      'proportionally accurate, professional law enforcement composite art.',
+      'Show only the face and head portrait. No body. Plain white background.',
+    ];
+
+    const attrMap = {
+      gender: 'Gender',
+      ageGroup: 'Approximate age',
+      ethnicity: 'Ethnicity',
+      complexion: 'Skin complexion',
+      build: 'Build',
+      hairColor: 'Hair color',
+      hairStyle: 'Hair style',
+      expression: 'Facial expression',
+      glasses: 'Eyewear',
+      headCovering: 'Head covering',
+      faceShape: 'Face shape',
+      eyes: 'Eyes',
+      eyeColor: 'Eye color',
+      nose: 'Nose',
+      ears: 'Ears',
+      lips: 'Mouth/Lips',
+      eyebrows: 'Eyebrows',
+      jaw: 'Jaw/Chin',
+      forehead: 'Forehead',
+      cheekbones: 'Cheekbones',
+      facialHair: 'Facial hair',
+      scarsMarks: 'Scars/Marks',
+      skinTexture: 'Skin texture',
+    };
+
+    for (const [key, label] of Object.entries(attrMap)) {
+      const val = attributes[key];
+
+      if (val && String(val).trim()) {
+        parts.push(`${label}: ${String(val).trim()}.`);
+      }
+    }
+
+    if (description?.trim()) {
+      parts.push(`Witness description: ${description.trim()}.`);
+    }
+
+    if (additionalPrompt?.trim()) {
+      parts.push(`Additional details: ${additionalPrompt.trim()}.`);
+    }
+
+    parts.push(
+      'Make it look exactly like an official police composite sketch used in real criminal investigations.'
+    );
+
+    const finalPrompt = parts.join(' ');
+
+    console.log(`📝 Built prompt (${finalPrompt.length} chars)`);
+
+    if (finalPrompt.length > 4000) {
+      return res.status(400).json({
+        success: false,
+        error: 'Combined prompt is too long. Please reduce descriptions.',
+      });
+    }
+
+    const imageUrl = await callImageAPI(
+      finalPrompt,
+      '1024x1024',
+      'sketch'
+    );
+
+    return res.status(200).json({
+      success: true,
+      imageUrl,
+      promptUsed: finalPrompt,
+      message: 'Forensic sketch generated successfully',
+    });
+
+  } catch (err) {
+    console.error('❌ /api/generate-sketch error:', err.message);
+
+    if (err.code === 'ECONNABORTED') {
+      return res.status(504).json({
+        success: false,
+        error: 'Request timed out. Please try again.',
+      });
+    }
+
+    const status = err.response?.status ?? 500;
+    const errorMsg =
+      err.response?.data?.error?.message ||
+      err.message ||
+      'Internal server error';
+
+    return res.status(status).json({
+      success: false,
+      error: errorMsg,
+    });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// HARDCODED SMTP CREDENTIALS — LOCAL TESTING ONLY
+// ═══════════════════════════════════════════════════════════════
+
+const SMTP_USER = 'mkmuzammil191@gmail.com';
+const SMTP_PASS = 'ieaa qsyu ilnb mrzn';
+const REPORT_TO = 'mkmuzammil191@gmail.com';
+
+// Labels used in the email
+const REPORT_ATTR_LABELS = {
+  gender: 'Gender',
+  ageGroup: 'Approximate age',
+  ethnicity: 'Ethnicity',
+  complexion: 'Skin complexion',
+  build: 'Build',
+  hairColor: 'Hair color',
+  hairStyle: 'Hair style',
+  expression: 'Facial expression',
+  glasses: 'Eyewear',
+  headCovering: 'Head covering',
+  faceShape: 'Face shape',
+  eyes: 'Eyes',
+  eyeColor: 'Eye color',
+  nose: 'Nose',
+  ears: 'Ears',
+  lips: 'Mouth / Lips',
+  eyebrows: 'Eyebrows',
+  jaw: 'Jaw / Chin',
+  forehead: 'Forehead',
+  cheekbones: 'Cheekbones',
+  facialHair: 'Facial hair',
+  scarsMarks: 'Scars / Marks',
+  skinTexture: 'Skin texture',
+};
+
+// SMTP transporter
+function createMailTransporter() {
+  const user = SMTP_USER.trim();
+  const pass = SMTP_PASS.replace(/\s+/g, '');
+
+  if (
+    !user ||
+    !pass ||
+    user === 'your-gmail-address@gmail.com' ||
+    pass === 'your-16-character-gmail-app-password'
+  ) {
+    throw new Error('Set SMTP_USER and SMTP_PASS in the code before testing.');
+  }
+
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
+    auth: {
+      user,
+      pass,
+    },
+  });
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function clip(value, max) {
+  return String(value ?? '').trim().slice(0, max);
+}
+
+function isAllowedImageUrl(url) {
+  try {
+    const u = new URL(url);
+
+    if (u.protocol !== 'https:') return false;
+
+    const h = u.hostname.toLowerCase();
+
+    return (
+      h.endsWith('.cloudinary.com') ||
+      h.endsWith('.blob.core.windows.net')
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function makeCaseNumber() {
+  const d = new Date();
+
+  const ymd =
+    `${d.getUTCFullYear()}` +
+    `${String(d.getUTCMonth() + 1).padStart(2, '0')}` +
+    `${String(d.getUTCDate()).padStart(2, '0')}`;
+
+  const rnd = Math.random().toString(36).slice(2, 7).toUpperCase();
+
+  return `FT-${ymd}-${rnd}`;
+}
+
+// Rate limit: 5 reports / 10 minutes / IP
+const reportHits = new Map();
+
+function reportRateLimited(req) {
+  const ip = (
+    req.headers['x-forwarded-for'] ||
+    req.ip ||
+    'unknown'
+  ).toString().split(',')[0].trim();
+
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+
+  const hits = (reportHits.get(ip) || [])
+    .filter((t) => now - t < windowMs);
+
+  if (hits.length >= 5) {
+    reportHits.set(ip, hits);
+    return true;
+  }
+
+  hits.push(now);
+  reportHits.set(ip, hits);
+
+  return false;
+}
+
+// EMAIL HTML TEMPLATE
+function buildReportEmailHtml(d) {
+  const e = escapeHtml;
+
+  const attrRows = d.attrList.length
+    ? d.attrList.map(([label, val], i) => `
+        <tr>
+          <td style="padding:11px 16px;background:${i % 2 ? '#FFFFFF' : '#F4F7FB'};color:#5A6F86;font-size:11px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;width:42%;border-bottom:1px solid #E3EAF3;">${e(label)}</td>
+          <td style="padding:11px 16px;background:${i % 2 ? '#FFFFFF' : '#F4F7FB'};color:#0B1B2E;font-size:14px;font-weight:600;border-bottom:1px solid #E3EAF3;">${e(val)}</td>
+        </tr>`).join('')
+    : `<tr><td style="padding:14px 16px;color:#5A6F86;font-size:13px;">No structured attributes were selected.</td></tr>`;
+
+  const infoRow = (label, value) => `
+    <tr>
+      <td style="padding:9px 0;color:#7C93AB;font-size:11px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;width:38%;vertical-align:top;">${e(label)}</td>
+      <td style="padding:9px 0;color:#0B1B2E;font-size:14px;font-weight:600;vertical-align:top;">${value ? e(value) : '<span style="color:#9FB2C6;font-weight:400;">Not provided</span>'}</td>
+    </tr>`;
+
+  const textBlock = (title, text) => text ? `
+    <tr><td style="padding:26px 32px 0 32px;">
+      <div style="font-size:11px;font-weight:800;letter-spacing:1.6px;color:#1565C0;text-transform:uppercase;margin-bottom:10px;">${e(title)}</div>
+      <div style="background:#F4F7FB;border-left:4px solid #4D9FFF;border-radius:8px;padding:14px 16px;color:#1B2B3F;font-size:14px;line-height:1.7;white-space:pre-wrap;">${e(text)}</div>
+    </td></tr>` : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>FaceTrace – Composite Sketch Report ${e(d.caseNo)}</title>
+<style>
+  @keyframes ftFadeUp { from { opacity:0; transform:translateY(18px); } to { opacity:1; transform:translateY(0); } }
+  @keyframes ftPulse { 0% { box-shadow:0 0 0 0 rgba(0,230,118,.65); } 70% { box-shadow:0 0 0 11px rgba(0,230,118,0); } 100% { box-shadow:0 0 0 0 rgba(0,230,118,0); } }
+  @keyframes ftShimmer { 0% { background-position:-600px 0; } 100% { background-position:600px 0; } }
+  @keyframes ftGlow { 0%,100% { border-color:#2D4E7A; box-shadow:0 0 0 rgba(77,159,255,0); } 50% { border-color:#4D9FFF; box-shadow:0 0 26px rgba(77,159,255,.45); } }
+  @keyframes ftBlink { 0%,100% { opacity:1; } 50% { opacity:.35; } }
+  .ft-card { animation: ftFadeUp .9s ease-out both; }
+  .ft-d1 { animation: ftFadeUp .9s ease-out .15s both; }
+  .ft-d2 { animation: ftFadeUp .9s ease-out .30s both; }
+  .ft-d3 { animation: ftFadeUp .9s ease-out .45s both; }
+  .ft-dot { animation: ftPulse 1.8s infinite; }
+  .ft-bar { background-image:linear-gradient(90deg,#0D47A1 0%,#4D9FFF 40%,#00D4FF 50%,#4D9FFF 60%,#0D47A1 100%); background-size:600px 100%; animation: ftShimmer 3.2s linear infinite; }
+  .ft-sketch { animation: ftGlow 3s ease-in-out infinite; }
+  .ft-live { animation: ftBlink 1.6s ease-in-out infinite; }
+  @media only screen and (max-width:620px) {
+    .ft-wrap { width:100% !important; }
+    .ft-pad { padding-left:18px !important; padding-right:18px !important; }
+  }
+  @media print {
+    .ft-card,.ft-d1,.ft-d2,.ft-d3,.ft-dot,.ft-bar,.ft-sketch,.ft-live {
+      animation:none !important;
+    }
+  }
+</style>
+</head>
+<body style="margin:0;padding:0;background:#E9EFF7;font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-text-size-adjust:100%;">
+
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;">Composite sketch submission ${e(d.caseNo)} – forensic sketch attached for police records.</div>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#E9EFF7;padding:28px 12px;">
+<tr><td align="center">
+
+  <table role="presentation" class="ft-wrap ft-card" width="640" cellpadding="0" cellspacing="0" style="width:640px;max-width:640px;background:#FFFFFF;border-radius:18px;overflow:hidden;box-shadow:0 18px 50px rgba(10,30,60,.18);">
+
+    <tr><td style="background:#0A1628;background-image:linear-gradient(135deg,#0A1628 0%,#0D2040 55%,#0A2850 100%);padding:30px 32px 22px 32px;" class="ft-pad">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+        <tr>
+          <td>
+            <div style="font-size:26px;font-weight:900;letter-spacing:4px;line-height:1;">
+              <span style="color:#4D9FFF;">FACE</span><span style="color:#ECF0F5;">TRACE</span>
+            </div>
+            <div style="margin-top:8px;color:#8BAAC8;font-size:10px;letter-spacing:2.4px;font-weight:600;">AI FORENSIC COMPOSITE SYSTEM</div>
+          </td>
+          <td align="right" style="vertical-align:top;">
+            <span style="display:inline-block;background:rgba(0,230,118,.12);border:1px solid rgba(0,230,118,.45);border-radius:20px;padding:6px 12px;">
+              <span class="ft-dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#00E676;vertical-align:middle;"></span>
+              <span class="ft-live" style="color:#00E676;font-size:10px;font-weight:800;letter-spacing:1.4px;vertical-align:middle;margin-left:6px;">SUBMITTED</span>
+            </span>
+          </td>
+        </tr>
+      </table>
+    </td></tr>
+
+    <tr><td class="ft-bar" style="height:4px;line-height:4px;font-size:0;background:#4D9FFF;">&nbsp;</td></tr>
+
+    <tr><td class="ft-pad ft-d1" style="padding:30px 32px 6px 32px;">
+      <div style="font-size:11px;font-weight:800;letter-spacing:2px;color:#1565C0;text-transform:uppercase;">Official Submission</div>
+      <div style="font-size:24px;font-weight:800;color:#0B1B2E;margin-top:6px;line-height:1.3;">Criminal Composite Sketch Report</div>
+      <div style="font-size:14px;color:#5A6F86;margin-top:8px;line-height:1.6;">
+        A forensic composite sketch has been submitted for review and filing in police records.
+        The sketch image is shown below and also attached to this e-mail as a downloadable file.
+      </div>
+    </td></tr>
+
+    <tr><td class="ft-pad ft-d1" style="padding:20px 32px 0 32px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#0A1628;border-radius:12px;">
+        <tr>
+          <td style="padding:16px 20px;">
+            <div style="color:#8BAAC8;font-size:10px;letter-spacing:1.6px;font-weight:700;">FACETRACE REFERENCE NO.</div>
+            <div style="color:#FFFFFF;font-size:22px;font-weight:900;letter-spacing:2px;margin-top:4px;font-family:'Courier New',monospace;">${e(d.caseNo)}</div>
+          </td>
+          <td align="right" style="padding:16px 20px;">
+            <div style="color:#8BAAC8;font-size:10px;letter-spacing:1.6px;font-weight:700;">SUBMITTED</div>
+            <div style="color:#ECF0F5;font-size:13px;font-weight:600;margin-top:4px;">${e(d.submittedAt)}</div>
+          </td>
+        </tr>
+      </table>
+    </td></tr>
+
+    <tr><td class="ft-pad ft-d2" style="padding:28px 32px 0 32px;">
+      <div style="font-size:11px;font-weight:800;letter-spacing:1.6px;color:#1565C0;text-transform:uppercase;margin-bottom:12px;">Composite Sketch</div>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+        <tr><td align="center" style="background:#FFFFFF;">
+          <img class="ft-sketch" src="cid:facetrace-sketch" alt="Composite sketch ${e(d.caseNo)}" width="560"
+               style="display:block;width:100%;max-width:560px;height:auto;border:3px solid #2D4E7A;border-radius:14px;background:#FFFFFF;">
+        </td></tr>
+        <tr><td align="center" style="padding-top:10px;color:#7C93AB;font-size:11px;letter-spacing:0.4px;">
+          AI-generated forensic composite &middot; ${e(d.caseNo)} &middot; File: ${e(d.fileName)}
+        </td></tr>
+      </table>
+    </td></tr>
+
+    <tr><td class="ft-pad ft-d3" style="padding:30px 32px 0 32px;">
+      <div style="font-size:11px;font-weight:800;letter-spacing:1.6px;color:#1565C0;text-transform:uppercase;margin-bottom:6px;">Reporter Details</div>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:2px solid #E3EAF3;">
+        ${infoRow('Reporter name', d.reporterName)}
+        ${infoRow('Contact', d.reporterContact)}
+        ${infoRow('Police station / location', d.station)}
+        ${infoRow('Existing FIR / case no.', d.externalCase)}
+      </table>
+    </td></tr>
+
+    <tr><td class="ft-pad" style="padding:30px 32px 0 32px;">
+      <div style="font-size:11px;font-weight:800;letter-spacing:1.6px;color:#1565C0;text-transform:uppercase;margin-bottom:10px;">Suspect Description Profile</div>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #E3EAF3;border-radius:10px;overflow:hidden;border-collapse:separate;">
+        ${attrRows}
+      </table>
+    </td></tr>
+
+    ${textBlock('Witness Statement', d.description)}
+    ${textBlock('Additional Clues', d.additionalPrompt)}
+    ${textBlock("Reporter's Notes", d.notes)}
+
+    <tr><td class="ft-pad" style="padding:30px 32px 32px 32px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#FFF8E1;border:1px solid #FFE082;border-radius:10px;">
+        <tr><td style="padding:14px 16px;color:#6B5200;font-size:12px;line-height:1.7;">
+          <strong>Important notice:</strong> This composite was generated with artificial intelligence from a witness
+          description. It is an investigative aid only and is <strong>not</strong> positive identification or evidence
+          of guilt. Please verify all information through official police procedures before acting on it.
+        </td></tr>
+      </table>
+    </td></tr>
+
+    <tr><td style="background:#0A1628;padding:22px 32px;" class="ft-pad">
+      <div style="color:#ECF0F5;font-size:13px;font-weight:800;letter-spacing:3px;"><span style="color:#4D9FFF;">FACE</span>TRACE</div>
+      <div style="color:#6B8FAF;font-size:11px;line-height:1.7;margin-top:8px;">
+        This is an automated message generated by the FaceTrace AI Forensic System.<br>
+        Reference ${e(d.caseNo)} &middot; ${e(d.submittedAt)}<br>
+        Please quote the reference number in all correspondence.
+      </div>
+    </td></tr>
+
+  </table>
+
+</td></tr>
+</table>
+</body>
+</html>`;
+}
+
+function buildReportEmailText(d) {
+  const lines = [
+    'FACETRACE – CRIMINAL COMPOSITE SKETCH REPORT',
+    '============================================',
+    `Reference no : ${d.caseNo}`,
+    `Submitted    : ${d.submittedAt}`,
+    '',
+    'REPORTER',
+    `Name         : ${d.reporterName || '-'}`,
+    `Contact      : ${d.reporterContact || '-'}`,
+    `Station/Loc. : ${d.station || '-'}`,
+    `FIR / Case   : ${d.externalCase || '-'}`,
+    '',
+    'SUSPECT PROFILE',
+    ...(d.attrList.length
+      ? d.attrList.map(([l, v]) => `${l}: ${v}`)
+      : ['(none selected)']),
+  ];
+
+  if (d.description) {
+    lines.push('', 'WITNESS STATEMENT', d.description);
+  }
+
+  if (d.additionalPrompt) {
+    lines.push('', 'ADDITIONAL CLUES', d.additionalPrompt);
+  }
+
+  if (d.notes) {
+    lines.push('', "REPORTER'S NOTES", d.notes);
+  }
+
+  lines.push(
+    '',
+    'The sketch image is attached to this e-mail.',
+    'AI-generated composite – investigative aid only, not positive identification.'
+  );
+
+  return lines.join('\n');
+}
+
+// ROUTE: Submit Report
+app.post('/api/submit-report', async (req, res) => {
+  try {
+    console.log('\n📨 POST /api/submit-report');
+
+    if (reportRateLimited(req)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Too many reports submitted. Please wait a few minutes and try again.',
+      });
+    }
+
+    const {
+      imageUrl,
+      reporterName = '',
+      reporterContact = '',
+      station = '',
+      externalCase = '',
+      notes = '',
+      attributes = {},
+      description = '',
+      additionalPrompt = '',
+    } = req.body || {};
+
+    if (!imageUrl || typeof imageUrl !== 'string' || !isAllowedImageUrl(imageUrl)) {
+      return res.status(400).json({
+        success: false,
+        error: 'A valid sketch image URL is required.',
+      });
+    }
+
+    if (!String(reporterName).trim()) {
+      return res.status(400).json({
+        success: false,
+        error: 'Reporter name is required.',
+      });
+    }
+
+    // Download sketch picture
+    const imgRes = await axios.get(imageUrl, {
+      responseType: 'arraybuffer',
+      timeout: 30_000,
+      maxContentLength: 15 * 1024 * 1024,
+    });
+
+    const contentType =
+      (imgRes.headers['content-type'] || 'image/png').split(';')[0];
+
+    const ext = contentType.includes('jpeg')
+      ? 'jpg'
+      : contentType.includes('webp')
+        ? 'webp'
+        : 'png';
+
+    const imageBuffer = Buffer.from(imgRes.data);
+
+    // Prepare report data
+    const caseNo = makeCaseNumber();
+    const fileName = `composite-sketch-${caseNo}.${ext}`;
+
+    const submittedAt =
+      new Date().toLocaleString('en-GB', {
+        timeZone: 'Asia/Karachi',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }) + ' (PKT)';
+
+    const attrList = [];
+
+    for (const [key, label] of Object.entries(REPORT_ATTR_LABELS)) {
+      const val = clip(attributes?.[key], 120);
+
+      if (val) {
+        attrList.push([label, val]);
+      }
+    }
+
+    const data = {
+      caseNo,
+      fileName,
+      submittedAt,
+      reporterName: clip(reporterName, 120),
+      reporterContact: clip(reporterContact, 120),
+      station: clip(station, 160),
+      externalCase: clip(externalCase, 80),
+      notes: clip(notes, 2000),
+      description: clip(description, 3000),
+      additionalPrompt: clip(additionalPrompt, 2000),
+      attrList,
+    };
+
+    // Send through SMTP
+    const transporter = createMailTransporter();
+
+    const looksLikeEmail =
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.reporterContact);
+
+    const info = await transporter.sendMail({
+      from: `"FaceTrace Forensic System" <${SMTP_USER}>`,
+      to: REPORT_TO,
+      ...(looksLikeEmail
+        ? { replyTo: data.reporterContact }
+        : {}),
+      subject: `[FaceTrace] Composite Sketch Report – ${caseNo}`,
+      text: buildReportEmailText(data),
+      html: buildReportEmailHtml(data),
+      attachments: [
+        {
+          filename: fileName,
+          content: imageBuffer,
+          contentType,
+          cid: 'facetrace-sketch',
+        },
+      ],
+    });
+
+    console.log(
+      `✅ Report ${caseNo} e-mailed to ${REPORT_TO} (${info.messageId})`
+    );
+
+    return res.status(200).json({
+      success: true,
+      caseNumber: caseNo,
+      message: 'Report submitted successfully',
+    });
+
+  } catch (err) {
+    console.error('❌ /api/submit-report error:', err.message);
+
+    if (err.code === 'EAUTH') {
+      return res.status(500).json({
+        success: false,
+        error: 'E-mail login failed. Check the hardcoded Gmail address and App Password.',
+      });
+    }
+
+    if (err.code === 'ECONNABORTED') {
+      return res.status(504).json({
+        success: false,
+        error: 'Could not download the sketch image in time. Please try again.',
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Failed to send the report. Please try again.',
+    });
+  }
+});
+
+// AI LINK
+app.get('/api/ai-link', (req, res) => {
+  const link = process.env.AI_LINK;
+
+  if (!link) {
+    return res.status(500).json({
+      success: false,
+      message: 'AI_LINK is not configured on the server',
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    url: link,
+  });
+});
+
+// Health Check
+app.get('/api/health', (_req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'FaceTrace API is running',
+    timestamp: new Date().toISOString(),
+    openaiConfigured: !!process.env.OPENAI_API_KEY,
+    cloudinaryConfigured: !!(
+      process.env.CLOUDINARY_CLOUD_NAME &&
+      process.env.CLOUDINARY_API_KEY
+    ),
+    emailConfigured: !!(
+      SMTP_USER &&
+      SMTP_PASS &&
+      SMTP_USER !== 'your-gmail-address@gmail.com' &&
+      SMTP_PASS !== 'your-16-character-gmail-app-password'
+    ),
+    modelsToTry: IMAGE_MODELS,
+  });
+});
+
+// Quick SMTP login test
+app.get('/api/email-check', async (_req, res) => {
+  try {
+    const transporter = createMailTransporter();
+
+    await transporter.verify();
+
+    res.status(200).json({
+      success: true,
+      user: SMTP_USER,
+      passLength: SMTP_PASS.replace(/\s+/g, '').length,
+      message: 'SMTP login OK',
+    });
+
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      user: SMTP_USER,
+      passLength: SMTP_PASS.replace(/\s+/g, '').length,
+      error: err.message,
+    });
+  }
+});
+
+// DATABASE & SERVER START
+mongoose
+  .connect(DB)
+  .then(() => console.log('✅ MongoDB connection successful'))
+  .catch((e) => console.log('❌ MongoDB error:', e.message));
+
+// For Vercel serverless deployment, export the app
+if (process.env.VERCEL) {
+  module.exports = app;
+} else {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`✅ Server running on port ${PORT}`);
+    console.log(`📡 Health  : GET  http://localhost:${PORT}/api/health`);
+    console.log(`🎨 Image   : POST http://localhost:${PORT}/api/generate-image`);
+    console.log(`🖼️  Sketch  : POST http://localhost:${PORT}/api/generate-sketch`);
+    console.log(`🚔 Report  : POST http://localhost:${PORT}/api/submit-report`);
+    console.log('');
+  });
+}

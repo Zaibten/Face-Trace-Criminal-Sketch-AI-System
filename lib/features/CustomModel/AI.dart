@@ -27,7 +27,7 @@ class _AIScreenState extends State<AIScreen> {
 
   // Base URL of your deployed Node.js API (no trailing slash)
   // e.g. https://your-backend.vercel.app
-  static const String _apiBaseUrl = 'https://facetraceserver.vercel.app';
+  static const String _apiBaseUrl = 'http://192.168.0.109:7000';
 
   // Fallback link used if the API call fails
   static const String _fallbackUrl =

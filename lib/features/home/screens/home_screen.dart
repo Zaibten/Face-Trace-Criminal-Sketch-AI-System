@@ -9,6 +9,7 @@
 //    • _GridPatternPainter (card background pattern)
 //    • HomeScreen          (AI image generator + animated sketch card)
 //    • CriminalSketchScreen (full forensic sketch with voice, attrs, Node API)
+//    • _ReportSheet        (Submit Report form)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import 'dart:async';
@@ -35,10 +36,11 @@ class _Server {
   /// • Android emulator  → 'http://10.0.2.2:9000'
   /// • iOS simulator     → 'http://127.0.0.1:9000'
   /// • Physical device   → 'http://<your-local-ip>:9000'
-  static const baseUrl = 'https://facetraceserver.vercel.app';
+  static const baseUrl = 'http://192.168.0.109:7000';
 
   static Uri generateImage() => Uri.parse('$baseUrl/api/generate-image');
   static Uri generateSketch() => Uri.parse('$baseUrl/api/generate-sketch');
+  static Uri submitReport() => Uri.parse('$baseUrl/api/submit-report');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -637,7 +639,18 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
   String _activeField = '';
   double _soundLevel = 0;
 
+  // ── Continuous voice-input state ────────────────────────────────────────────
+  bool _wantListening = false;          // true until the USER stops the mic
+  bool _restartPending = false;
+  String _baseText = '';                // text already in the box before this speech segment
+  Timer? _levelTimer;
+  final Stopwatch _recWatch = Stopwatch();
+  final ValueNotifier<int> _wave = ValueNotifier<int>(0);
+  final List<double> _levels = <double>[];
+  double _smooth = 0;
+
   bool _isGenerating = false;
+  bool _isSubmitting = false;           // Submit Report in progress
   String? _imageUrl, _errorMsg;
   double _progress = 0;
   String _statusMsg = '';
@@ -729,37 +742,133 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
     ];
   }
 
+  // ═════════════════ VOICE INPUT (continuous, WhatsApp-style) ═════════════════
+
   Future<void> _initSpeech() async {
     _speechAvail = await _speech.initialize(
-      onStatus: (s) { if (mounted && (s == 'done' || s == 'notListening'))
-          setState(() => _isListening = false); },
-      onError: (_) { if (mounted) setState(() => _isListening = false); },
+      onStatus: (s) {
+        if (!mounted) return;
+        if (s == 'done' || s == 'notListening') {
+          // The OS ends a session after a short silence — keep going
+          // unless the USER pressed stop.
+          if (_wantListening) {
+            _scheduleRestart();
+          } else {
+            setState(() => _isListening = false);
+          }
+        }
+      },
+      onError: (e) {
+        if (!mounted) return;
+        if (_wantListening && !e.permanent) {
+          _scheduleRestart();            // e.g. no-match / short timeout
+        } else {
+          _endListeningUi();             // permanent error (permission, etc.)
+        }
+      },
     );
     if (mounted) setState(() {});
+  }
+
+  /// Resets all recording UI/state (does not touch the text).
+  void _endListeningUi() {
+    _wantListening = false;
+    _levelTimer?.cancel();
+    _levelTimer = null;
+    _recWatch.stop();
+    _soundLevel = 0;
+    if (mounted) setState(() => _isListening = false);
+  }
+
+  void _scheduleRestart() {
+    if (_restartPending) return;
+    _restartPending = true;
+    Future.delayed(const Duration(milliseconds: 300), () async {
+      _restartPending = false;
+      if (!mounted || !_wantListening) return;
+      if (_speech.isListening) return;
+      await _startListen();
+    });
+  }
+
+  Future<void> _stopListening() async {
+    _wantListening = false;
+    _levelTimer?.cancel();
+    _levelTimer = null;
+    _recWatch.stop();
+    try { await _speech.stop(); } catch (_) {}
+    _soundLevel = 0;
+    if (mounted) setState(() => _isListening = false);
   }
 
   Future<void> _toggleMic(String field) async {
     if (!_speechAvail) { _snack('⚠️ Microphone not available'); return; }
     HapticFeedback.selectionClick();
+
+    // Tap again (mic / ✕) → stop
     if (_isListening && _activeField == field) {
-      await _speech.stop();
-      setState(() => _isListening = false);
-    } else {
-      if (_isListening) await _speech.stop();
-      setState(() { _isListening = true; _activeField = field; });
-      await _speech.listen(
-        onResult: (r) { if (!mounted) return;
-          setState(() {
-            final ctrl = field == 'desc' ? _descCtrl : _promptCtrl;
-            ctrl.text = r.recognizedWords;
-            ctrl.selection = TextSelection.fromPosition(TextPosition(offset: ctrl.text.length));
-          });
-        },
-        listenFor: const Duration(seconds: 45),
-        pauseFor: const Duration(seconds: 6),
-        partialResults: true, localeId: 'en_US', cancelOnError: true,
-      );
+      await _stopListening();
+      return;
     }
+    if (_isListening) await _stopListening();
+
+    _wantListening = true;
+    _levels.clear();
+    _smooth = 0;
+    _recWatch..reset()..start();
+    setState(() { _isListening = true; _activeField = field; });
+
+    // Drives the scrolling waveform + timer (no full-screen rebuilds)
+    _levelTimer?.cancel();
+    _levelTimer = Timer.periodic(const Duration(milliseconds: 80), (_) {
+      if (!mounted || !_wantListening) return;
+      _smooth = _smooth * 0.5 + _soundLevel * 0.5;
+      _levels.add(_smooth);
+      if (_levels.length > 80) _levels.removeAt(0);
+      _wave.value++;
+    });
+
+    await _startListen();
+  }
+
+  Future<void> _startListen() async {
+    if (!mounted || !_wantListening) return;
+    final ctrl = _activeField == 'desc' ? _descCtrl : _promptCtrl;
+    // Whatever is already in the box (typed or previously spoken) is kept.
+    _baseText = ctrl.text.trimRight();
+    try {
+      await _speech.listen(
+        onResult: (r) {
+          if (!mounted) return;
+          final sep = _baseText.isEmpty ? '' : ' ';
+          ctrl.text = '$_baseText$sep${r.recognizedWords}';
+          ctrl.selection = TextSelection.fromPosition(TextPosition(offset: ctrl.text.length));
+          setState(() {});
+        },
+        onSoundLevelChange: (l) {
+          // Android ≈ -2..10 dB, iOS ≈ -50..0 → normalise to 0..1
+          final n = l >= -2 ? (l + 2) / 12 : (l + 50) / 50;
+          _soundLevel = n.clamp(0.0, 1.0);
+        },
+        listenFor: const Duration(minutes: 5),
+        pauseFor: const Duration(seconds: 30),
+        partialResults: true,
+        localeId: 'en_US',
+        cancelOnError: false,
+        listenMode: stt.ListenMode.dictation,
+      );
+    } catch (_) {
+      if (_wantListening) _scheduleRestart();
+    }
+  }
+
+  /// Called when the user types while the mic is recording into that field:
+  /// restart the session so the typed text becomes the new base text.
+  void _onTypedWhileListening(String field) {
+    if (_isListening && _activeField == field) {
+      _speech.cancel(); // status handler restarts with the updated text
+    }
+    setState(() {});
   }
 
   // ── Builds the structured attribute map sent to the Node server ─────────────
@@ -879,6 +988,56 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
     }
   }
 
+  // ── Submit Report → Node.js POST /api/submit-report (e-mails the sketch) ────
+  Future<void> _submitReport() async {
+    if (_imageUrl == null || _isSubmitting) return;
+    HapticFeedback.mediumImpact();
+
+    // Ask for reporter details first
+    final form = await showModalBottomSheet<Map<String, String>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => const _ReportSheet(),
+    );
+    if (form == null || !mounted) return;
+
+    setState(() => _isSubmitting = true);
+    try {
+      final res = await http.post(
+        _Server.submitReport(),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'imageUrl':         _imageUrl,
+          'attributes':       _buildAttributes(),
+          'description':      _descCtrl.text.trim(),
+          'additionalPrompt': _promptCtrl.text.trim(),
+          'reporterName':     form['name'],
+          'reporterContact':  form['contact'],
+          'station':          form['station'],
+          'externalCase':     form['caseNo'],
+          'notes':            form['notes'],
+        }),
+      ).timeout(
+        const Duration(seconds: 90),
+        onTimeout: () => throw Exception('Request timed out. Please try again.'),
+      );
+
+      final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+
+      if (res.statusCode == 200 && decoded['success'] == true) {
+        HapticFeedback.heavyImpact();
+        if (mounted) _snack('✓ Report sent to police  •  Ref: ${decoded['caseNumber']}');
+      } else {
+        throw Exception(decoded['error'] ?? 'Report failed (HTTP ${res.statusCode})');
+      }
+    } catch (e) {
+      if (mounted) _snack('Report failed: ${e.toString().replaceFirst('Exception: ', '')}');
+    } finally {
+      if (mounted) setState(() => _isSubmitting = false);
+    }
+  }
+
   Future<void> _share() async {
     try {
       final img = await _screenshotCtrl.capture(
@@ -918,6 +1077,7 @@ Future<void> _download() async {
 
   void _resetAll() {
     HapticFeedback.mediumImpact();
+    if (_isListening) _stopListening();
     setState(() {
       _descCtrl.clear(); _promptCtrl.clear();
       _imageUrl = null; _errorMsg = null; _isGenerating = false; _progress = 0;
@@ -1151,6 +1311,7 @@ Future<void> _download() async {
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Expanded(child: TextField(
               controller: _descCtrl, maxLines: 5,
+              onChanged: (_) => _onTypedWhileListening('desc'),
               style: const TextStyle(color: _C.textPrimary, fontSize: 13, height: 1.6),
               decoration: const InputDecoration(
                 border: InputBorder.none,
@@ -1177,19 +1338,64 @@ Future<void> _download() async {
     );
   }
 
-  Widget _buildWaveform() => AnimatedBuilder(
-    animation: _waveCtrl,
-    builder: (_, __) => SizedBox(height: 32,
-      child: Row(mainAxisAlignment: MainAxisAlignment.center, children: List.generate(22, (i) {
-        final h = 4 + 16 * math.sin((i + _waveCtrl.value * 22) * 0.6).abs()
-            * _soundLevel.clamp(0.2, 1.0);
-        return Container(width: 3, height: h,
-          margin: const EdgeInsets.symmetric(horizontal: 1.5),
-          decoration: BoxDecoration(
-            color: _C.blue.withOpacity(0.5 + 0.5 * _waveCtrl.value),
-            borderRadius: BorderRadius.circular(2)));
-      })),
-    ),
+  // ── WhatsApp-style recording bar: red dot · timer · live waveform · ✕ ───────
+  Widget _buildWaveform() => ValueListenableBuilder<int>(
+    valueListenable: _wave,
+    builder: (_, __, ___) {
+      final secs = _recWatch.elapsed.inSeconds;
+      final t = '${(secs ~/ 60).toString().padLeft(2, '0')}:'
+          '${(secs % 60).toString().padLeft(2, '0')}';
+      return Container(
+        margin: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+        padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+        decoration: BoxDecoration(
+          color: _C.surface,
+          borderRadius: BorderRadius.circular(28),
+          border: Border.all(color: _C.border),
+        ),
+        child: Row(children: [
+          FadeTransition(
+            opacity: _waveCtrl,
+            child: const Icon(Icons.fiber_manual_record_rounded, color: _C.red, size: 12),
+          ),
+          const SizedBox(width: 6),
+          Text(t, style: const TextStyle(color: _C.textPrimary, fontSize: 12,
+              fontWeight: FontWeight.w700, fontFeatures: [FontFeature.tabularFigures()])),
+          const SizedBox(width: 12),
+          Expanded(child: SizedBox(height: 30, child: LayoutBuilder(builder: (_, c) {
+            const barW = 3.0, gap = 2.0;
+            final count = math.max(1, (c.maxWidth / (barW + gap)).floor());
+            final data = _levels.length > count
+                ? _levels.sublist(_levels.length - count)
+                : List<double>.from(_levels);
+            return Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: data.map((v) => Container(
+                width: barW, height: 3 + 24 * v.clamp(0.0, 1.0),
+                margin: const EdgeInsets.symmetric(horizontal: gap / 2),
+                decoration: BoxDecoration(
+                  color: _C.blue.withOpacity(0.55 + 0.45 * v.clamp(0.0, 1.0)),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              )).toList(),
+            );
+          }))),
+          const SizedBox(width: 8),
+          GestureDetector(
+            onTap: () => _toggleMic(_activeField),
+            child: Container(
+              width: 30, height: 30,
+              decoration: BoxDecoration(
+                color: _C.red.withOpacity(0.15), shape: BoxShape.circle,
+                border: Border.all(color: _C.red.withOpacity(0.6)),
+              ),
+              child: const Icon(Icons.close_rounded, color: _C.red, size: 16),
+            ),
+          ),
+        ]),
+      );
+    },
   );
 
   Widget _micBtn(String field) {
@@ -1201,13 +1407,14 @@ Future<void> _download() async {
         onTap: () => _toggleMic(field),
         child: Container(width: 40, height: 40, margin: const EdgeInsets.all(4),
           decoration: BoxDecoration(
-            color: active ? _C.blue.withOpacity(0.2) : _C.surface,
+            color: active ? _C.red.withOpacity(0.18) : _C.surface,
             borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: active ? _C.blue : _C.border, width: active ? 1.5 : 1),
-            boxShadow: active ? [BoxShadow(color: _C.blue.withOpacity(0.3), blurRadius: 12)] : null,
+            border: Border.all(color: active ? _C.red : _C.border, width: active ? 1.5 : 1),
+            boxShadow: active ? [BoxShadow(color: _C.red.withOpacity(0.3), blurRadius: 12)] : null,
           ),
-          child: Icon(active ? Icons.mic_rounded : Icons.mic_none_outlined,
-              color: active ? _C.blue : _C.textMuted, size: 18)),
+          // ✕ while recording, mic when idle
+          child: Icon(active ? Icons.close_rounded : Icons.mic_none_outlined,
+              color: active ? _C.red : _C.textMuted, size: 18)),
       ),
     );
   }
@@ -1401,6 +1608,7 @@ Future<void> _download() async {
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Expanded(child: TextField(
               controller: _promptCtrl, maxLines: 4,
+              onChanged: (_) => _onTypedWhileListening('prompt'),
               style: const TextStyle(color: _C.textPrimary, fontSize: 13, height: 1.6),
               decoration: const InputDecoration(
                 border: InputBorder.none,
@@ -1573,7 +1781,43 @@ Future<void> _download() async {
             const LinearGradient(colors: [Color(0xFF4A148C), Color(0xFF6A1B9A)]),
             _generate, compact: true),
       ]),
+      const SizedBox(height: 10),
+      _buildSubmitReportBtn(),
     ]),
+  );
+
+  // ── Submit Report button (e-mails the sketch to the police inbox) ───────────
+  Widget _buildSubmitReportBtn() => GestureDetector(
+    onTap: _isSubmitting ? null : _submitReport,
+    child: Container(
+      width: double.infinity, height: 54,
+      decoration: BoxDecoration(
+        gradient: _isSubmitting ? null : const LinearGradient(
+          colors: [Color(0xFFB71C1C), Color(0xFFD32F2F)],
+          begin: Alignment.topLeft, end: Alignment.bottomRight,
+        ),
+        color: _isSubmitting ? _C.card : null,
+        borderRadius: BorderRadius.circular(14),
+        border: _isSubmitting ? Border.all(color: _C.border) : null,
+        boxShadow: _isSubmitting ? null : [BoxShadow(
+            color: _C.red.withOpacity(0.3), blurRadius: 18, offset: const Offset(0, 6))],
+      ),
+      child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+        _isSubmitting
+            ? const SizedBox(width: 18, height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2, color: _C.red))
+            : const Icon(Icons.local_police_rounded, color: Colors.white, size: 20),
+        const SizedBox(width: 10),
+        Column(mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(_isSubmitting ? 'Sending Report…' : 'Submit Report',
+              style: const TextStyle(color: Colors.white, fontSize: 13,
+                  fontWeight: FontWeight.w800, letterSpacing: 0.5)),
+          Text(_isSubmitting ? 'رپورٹ بھیجی جا رہی ہے…' : 'رپورٹ جمع کروائیں',
+              style: const TextStyle(color: Colors.white60, fontSize: 10)),
+        ]),
+      ]),
+    ),
   );
 
   Widget _badge(IconData icon, String label, Color color) => Container(
@@ -1635,9 +1879,172 @@ Future<void> _download() async {
 
   @override
   void dispose() {
+    _wantListening = false;
+    _levelTimer?.cancel();
+    _recWatch.stop();
+    _wave.dispose();
     _descCtrl.dispose(); _promptCtrl.dispose(); _scrollCtrl.dispose();
     _pulseCtrl.dispose(); _fadeCtrl.dispose(); _headerCtrl.dispose(); _waveCtrl.dispose();
     _speech.stop();
     super.dispose();
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  REPORT SHEET  –  reporter details form shown before the report is e-mailed
+//  Pops with a Map<String,String> (name, contact, station, caseNo, notes)
+//  or null when cancelled.
+// ═══════════════════════════════════════════════════════════════════════════════
+class _ReportSheet extends StatefulWidget {
+  const _ReportSheet();
+  @override State<_ReportSheet> createState() => _ReportSheetState();
+}
+
+class _ReportSheetState extends State<_ReportSheet> {
+  final _name    = TextEditingController();
+  final _contact = TextEditingController();
+  final _station = TextEditingController();
+  final _caseNo  = TextEditingController();
+  final _notes   = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _name.dispose(); _contact.dispose(); _station.dispose();
+    _caseNo.dispose(); _notes.dispose();
+    super.dispose();
+  }
+
+  void _send() {
+    if (_name.text.trim().isEmpty) {
+      setState(() => _error = 'Reporter name is required  /  نام درج کرنا ضروری ہے');
+      return;
+    }
+    HapticFeedback.mediumImpact();
+    Navigator.pop(context, <String, String>{
+      'name':    _name.text.trim(),
+      'contact': _contact.text.trim(),
+      'station': _station.text.trim(),
+      'caseNo':  _caseNo.text.trim(),
+      'notes':   _notes.text.trim(),
+    });
+  }
+
+  Widget _field(TextEditingController ctrl, String label, String urdu, IconData icon,
+      {int maxLines = 1, TextInputType? keyboard, bool required = false}) =>
+    Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+      decoration: BoxDecoration(
+        color: _C.card, borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: _C.border),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(icon, color: _C.blue, size: 12),
+          const SizedBox(width: 6),
+          Text(required ? '$label *' : label,
+              style: const TextStyle(color: _C.textSecondary, fontSize: 10, fontWeight: FontWeight.w700)),
+          const SizedBox(width: 6),
+          Text(urdu, style: const TextStyle(color: _C.textMuted, fontSize: 9)),
+        ]),
+        TextField(
+          controller: ctrl, maxLines: maxLines, keyboardType: keyboard,
+          cursorColor: _C.blue,
+          onChanged: (_) { if (_error != null) setState(() => _error = null); },
+          style: const TextStyle(color: _C.textPrimary, fontSize: 13),
+          decoration: const InputDecoration(
+            border: InputBorder.none, isDense: true,
+            contentPadding: EdgeInsets.symmetric(vertical: 8),
+          ),
+        ),
+      ]),
+    );
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: Container(
+        decoration: const BoxDecoration(
+          color: _C.surface,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          border: Border(top: BorderSide(color: _C.borderHi, width: 1.2)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+            child: Column(mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Center(child: Container(width: 42, height: 4,
+                  decoration: BoxDecoration(color: _C.border, borderRadius: BorderRadius.circular(2)))),
+              const SizedBox(height: 16),
+              Row(children: [
+                Container(width: 40, height: 40,
+                  decoration: BoxDecoration(
+                    color: _C.red.withOpacity(0.15), borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: _C.red.withOpacity(0.4))),
+                  child: const Icon(Icons.local_police_rounded, color: _C.red, size: 20)),
+                const SizedBox(width: 12),
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: const [
+                  Text('Submit Report to Police', style: TextStyle(color: _C.textPrimary,
+                      fontSize: 15, fontWeight: FontWeight.w800)),
+                  Text('پولیس کو رپورٹ بھیجیں', style: _C.tsUrdu),
+                ])),
+              ]),
+              const SizedBox(height: 6),
+              const Text(
+                'The sketch image and all details will be e-mailed so the police station can add them to their record.',
+                style: TextStyle(color: _C.textMuted, fontSize: 11, height: 1.5)),
+              const SizedBox(height: 16),
+              _field(_name, 'Reporter name', 'آپ کا نام', Icons.person_rounded, required: true),
+              _field(_contact, 'Phone or e-mail', 'فون یا ای میل', Icons.call_rounded,
+                  keyboard: TextInputType.emailAddress),
+              _field(_station, 'Police station / location', 'تھانہ / مقام', Icons.location_on_rounded),
+              _field(_caseNo, 'Existing FIR / case no. (optional)', 'ایف آئی آر نمبر', Icons.badge_rounded),
+              _field(_notes, 'Notes for police (optional)', 'پولیس کے لیے نوٹس', Icons.notes_rounded,
+                  maxLines: 3),
+              if (_error != null) Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Row(children: [
+                  const Icon(Icons.error_outline_rounded, color: _C.red, size: 14),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(_error!,
+                      style: const TextStyle(color: _C.red, fontSize: 11))),
+                ]),
+              ),
+              Row(children: [
+                Expanded(child: GestureDetector(
+                  onTap: () => Navigator.pop(context),
+                  child: Container(height: 50,
+                    decoration: BoxDecoration(color: _C.card, borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: _C.border)),
+                    alignment: Alignment.center,
+                    child: const Text('Cancel', style: TextStyle(color: _C.textSecondary,
+                        fontSize: 13, fontWeight: FontWeight.w700))),
+                )),
+                const SizedBox(width: 10),
+                Expanded(flex: 2, child: GestureDetector(
+                  onTap: _send,
+                  child: Container(height: 50,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(colors: [Color(0xFFB71C1C), Color(0xFFD32F2F)]),
+                      borderRadius: BorderRadius.circular(14),
+                      boxShadow: [BoxShadow(color: _C.red.withOpacity(0.3),
+                          blurRadius: 16, offset: const Offset(0, 5))]),
+                    child: Row(mainAxisAlignment: MainAxisAlignment.center, children: const [
+                      Icon(Icons.send_rounded, color: Colors.white, size: 16),
+                      SizedBox(width: 8),
+                      Text('Send Report  /  بھیجیں', style: TextStyle(color: Colors.white,
+                          fontSize: 13, fontWeight: FontWeight.w800)),
+                    ])),
+                )),
+              ]),
+            ]),
+          ),
+        ),
+      ),
+    );
   }
 }
