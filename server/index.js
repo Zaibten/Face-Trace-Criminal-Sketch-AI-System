@@ -1,11 +1,10 @@
 // ═══════════════════════════════════════════════════════════════
 //  FaceTrace – index.js  (ALL APIs in this one file)
-//  New in this version:
-//   • Reports are saved in MongoDB (Report model) with isOnline (default false)
-//   • Every generated sketch is auto-saved (SavedSketch model)
-//   • Sketch → matched against previous reports (attribute similarity)
-//   • Photo upload → AI describes visible features → matched against reports
-//   • Records list/detail with filters, saved-sketch list/delete
+//   • Every data route needs a logged-in user (x-auth-token) → data is per user
+//   • Reports store the submitter's username; approved = isOnline (admin switch)
+//   • Every generated sketch is auto-saved (SavedSketch) – identical sketches are grouped
+//   • Sketch → matched against ONLINE reports; "mine" = already reported by you
+//   • Records list (all approved) or ?mine=true (my reports, approved / pending)
 // ═══════════════════════════════════════════════════════════════
 console.log('');
 console.log('******* Face Trace Server Side *******');
@@ -15,6 +14,7 @@ require('dotenv').config();
 const express = require('express');
 const mongoose = require('mongoose');
 const axios = require('axios');
+const jwt = require('jsonwebtoken');
 const cloudinary = require('cloudinary').v2;
 const nodemailer = require('nodemailer');
 
@@ -31,14 +31,13 @@ app.use(authRouter);
 // ───────────────────────────────────────────────────────────────
 //  CONFIG
 // ───────────────────────────────────────────────────────────────
-// SMTP now comes from .env (SMTP_USER, SMTP_PASS, REPORT_TO).
 const SMTP_USER = process.env.SMTP_USER || '';
 const SMTP_PASS = process.env.SMTP_PASS || '';
 const REPORT_TO = process.env.REPORT_TO || SMTP_USER;
 
-// false = sketches/photos are matched against ALL saved reports
-// true  = only against reports whose Online switch is ON
-const MATCH_ONLY_ONLINE = process.env.MATCH_ONLY_ONLINE === 'true';
+// Must be the SAME secret your routes/auth.js signs the login token with.
+const JWT_SECRET = process.env.JWT_SECRET || 'passwordKey';
+
 const SKETCH_MATCH_MIN_SCORE = 0.6;
 const PHOTO_MATCH_MIN_SCORE = 0.5;
 const MIN_ATTRS_COMPARED = 3;
@@ -81,8 +80,19 @@ const reportSchema = new mongoose.Schema(
     station: { type: String, default: '' },
     externalCase: { type: String, default: '' },
     notes: { type: String, default: '' },
-    isOnline: { type: Boolean, default: false, index: true }, // default OFF
+    // ── who submitted it (logged-in user)
+    ownerId: { type: String, default: '', index: true },
+    ownerName: { type: String, default: '' },
+    signature: { type: String, default: '' }, // same-sketch fingerprint
+    // ── crime scene info (shown when a sketch matches this record)
+    crimeScene: { type: String, default: '' },
+    crimeType: { type: String, default: '' },
+    crimeDate: { type: Date },
+    crimeDetails: { type: String, default: '' },
+    isOnline: { type: Boolean, default: false, index: true }, // false = pending, true = approved
     emailSent: { type: Boolean, default: false },
+    visionAttributes: { type: mongoose.Schema.Types.Mixed, default: {} },
+    visionDone: { type: Boolean, default: false },
   },
   { timestamps: true, minimize: false }
 );
@@ -90,16 +100,51 @@ const Report = mongoose.models.Report || mongoose.model('Report', reportSchema);
 
 const sketchSchema = new mongoose.Schema(
   {
+    ownerId: { type: String, default: '', index: true },
+    ownerName: { type: String, default: '' },
+    signature: { type: String, default: '' },
     imageUrl: String,
     attributes: { type: mongoose.Schema.Types.Mixed, default: {} },
     description: { type: String, default: '' },
     additionalPrompt: { type: String, default: '' },
     topMatchScore: { type: Number, default: 0 },
+    visionAttributes: { type: mongoose.Schema.Types.Mixed, default: {} },
+    visionDone: { type: Boolean, default: false },
   },
   { timestamps: true, minimize: false }
 );
 const SavedSketch =
   mongoose.models.SavedSketch || mongoose.model('SavedSketch', sketchSchema);
+
+// ───────────────────────────────────────────────────────────────
+//  LOGIN CHECK  – every user only sees / changes their own data
+// ───────────────────────────────────────────────────────────────
+async function requireUser(req, res, next) {
+  try {
+    const token = req.header('x-auth-token');
+    if (!token) return res.status(401).json({ success: false, error: 'Please log in first.' });
+
+    const v = jwt.verify(token, JWT_SECRET);
+    const id = String(v.id || v._id || v.userId || '');
+    if (!id) return res.status(401).json({ success: false, error: 'Invalid login. Please log in again.' });
+
+    const User = mongoose.models.User || mongoose.models.user;
+    let name = v.username || v.name || '';
+    if (User) {
+      const u = await User.findById(id).lean();
+      if (!u) return res.status(401).json({ success: false, error: 'Account not found. Please log in again.' });
+      name = u.username || u.name || u.email || name;
+    }
+    req.user = { id, name: String(name || 'user') };
+    next();
+  } catch (_) {
+    res.status(401).json({ success: false, error: 'Session expired. Please log in again.' });
+  }
+}
+
+app.get('/api/me', requireUser, (req, res) => {
+  res.json({ success: true, user: { id: req.user.id, name: req.user.name } });
+});
 
 // ───────────────────────────────────────────────────────────────
 //  ATTRIBUTES  (labels, match weights, allowed values)
@@ -183,6 +228,12 @@ function toBool(v) {
   return v === true || String(v).toLowerCase() === 'true';
 }
 
+function toDateOrUndefined(v) {
+  if (!v) return undefined;
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? undefined : d;
+}
+
 function isAllowedImageUrl(url) {
   try {
     const u = new URL(url);
@@ -217,6 +268,70 @@ function sameValue(a, b) {
   return a.length > 3 && b.length > 3 && (a.includes(b) || b.includes(a));
 }
 
+/** Fingerprint of a sketch request: same attributes + same texts = same sketch. */
+function sketchSignature(d) {
+  const a = cleanAttrs(d && d.attributes);
+  const attrPart = Object.keys(a).sort().map((k) => `${k}=${norm(a[k])}`).join('|');
+  const text = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return `${attrPart}#${text(d && d.description)}#${text(d && d.additionalPrompt)}`;
+}
+
+/** Groups identical sketches (list must be newest first). Newest = group[0]. */
+function groupSketches(list) {
+  const map = new Map();
+  for (const s of list) {
+    const key = s.signature || sketchSignature(s);
+    const g = map.get(key);
+    if (g) g.push(s);
+    else map.set(key, [s]);
+  }
+  return [...map.values()];
+}
+
+// Pencil images have no real colour, so colour guesses are never used.
+const VISION_SKIP_KEYS = ['complexion', 'hairColor', 'eyeColor', 'ethnicity'];
+// If a document has fewer attributes than this, the image is read by AI.
+const VISION_MIN_ATTRS = 6;
+
+/** Saved attributes win; AI-read features only fill the gaps. */
+function effectiveAttrs(doc) {
+  const out = cleanAttrs(doc && doc.attributes);
+  const seen = cleanAttrs(doc && doc.visionAttributes);
+  for (const [k, v] of Object.entries(seen)) {
+    if (!out[k] && !VISION_SKIP_KEYS.includes(k)) out[k] = v;
+  }
+  return out;
+}
+
+function needsVision(doc) {
+  return (
+    doc && doc.imageUrl && !doc.visionDone &&
+    Object.keys(effectiveAttrs(doc)).length < VISION_MIN_ATTRS
+  );
+}
+
+/** Read the image once with the vision model and cache the result. */
+async function ensureVision(Model, doc) {
+  if (!needsVision(doc)) return doc;
+  try {
+    const seen = await describeImageSource(doc.imageUrl);
+    await Model.updateOne({ _id: doc._id }, { visionAttributes: seen, visionDone: true });
+    doc.visionAttributes = seen;
+    doc.visionDone = true;
+  } catch (e) {
+    console.error('⚠️ Vision read failed:', e.response?.data?.error?.message || e.message);
+  }
+  return doc;
+}
+
+async function ensureVisionMany(Model, docs, max = 6) {
+  const todo = docs.filter(needsVision).slice(0, max);
+  await Promise.all(todo.map((d) => ensureVision(Model, d)));
+  return docs;
+}
+
+const imageKey = (url) => String(url || '').split('?')[0];
+
 /** Compare two attribute maps. Returns null when they cannot be compared. */
 function scoreAttributes(a, b) {
   let comparedW = 0;
@@ -244,49 +359,95 @@ function scoreAttributes(a, b) {
   return { score: matchedW / comparedW, compared, matchedFields };
 }
 
+/** Side-by-side comparison, so the app can show why a record matched. */
+function compareAttributes(a, b) {
+  const rows = [];
+  for (const key of Object.keys(MATCH_WEIGHTS)) {
+    const va = norm(a[key]);
+    const vb = norm(b[key]);
+    if (!va || !vb) continue;
+    rows.push({
+      key,
+      label: ATTR_LABELS[key],
+      sketch: a[key],
+      record: b[key],
+      match: sameValue(va, vb),
+    });
+  }
+  return rows;
+}
+
 // What the API returns for a record (edit here to expose/hide fields).
-function publicRecord(r, extra = {}) {
+function publicRecord(r, extra = {}, viewerId = '') {
   return {
     id: String(r._id),
     caseNumber: r.caseNumber,
     imageUrl: r.imageUrl,
-    attributes: r.attributes || {},
+    attributes: effectiveAttrs(r),
     description: r.description || '',
     additionalPrompt: r.additionalPrompt || '',
     station: r.station || '',
     externalCase: r.externalCase || '',
     notes: r.notes || '',
+    crimeScene: r.crimeScene || '',
+    crimeType: r.crimeType || '',
+    crimeDate: r.crimeDate || null,
+    crimeDetails: r.crimeDetails || '',
+    submittedBy: r.ownerName || '',                    // username of the reporter
+    mine: !!viewerId && r.ownerId === viewerId,        // reported by the logged-in user
     isOnline: !!r.isOnline,
+    approved: !!r.isOnline,
     createdAt: r.createdAt,
     // reporterName / reporterContact are intentionally NOT returned.
     ...extra,
   };
 }
 
-async function findMatches(attributes, { minScore, limit = 5 } = {}) {
-  const attrs = cleanAttrs(attributes);
-  if (Object.keys(attrs).length < MIN_ATTRS_COMPARED) return [];
+/** Only reports with Online = true (approved) take part in matching. */
+async function loadOnlineReports() {
+  return Report.find({ isOnline: true }).sort({ createdAt: -1 }).limit(1000).lean();
+}
 
-  const filter = MATCH_ONLY_ONLINE ? { isOnline: true } : {};
-  const records = await Report.find(filter)
-    .sort({ createdAt: -1 })
-    .limit(1000)
-    .lean();
-
+function rankMatches(records, attrs, minScore, limit, imageUrls = [], viewerId = '') {
+  const imgKeys = new Set([].concat(imageUrls || []).filter(Boolean).map(imageKey));
   const out = [];
   for (const r of records) {
-    const s = scoreAttributes(attrs, r.attributes || {});
+    const recAttrs = effectiveAttrs(r);
+
+    // Same picture saved as a record = certain match.
+    if (imgKeys.size && imgKeys.has(imageKey(r.imageUrl))) {
+      out.push(
+        publicRecord(r, {
+          score: 1,
+          comparedCount: 0,
+          matchedFields: ['Identical image'],
+          comparison: compareAttributes(attrs, recAttrs),
+        }, viewerId)
+      );
+      continue;
+    }
+
+    const s = scoreAttributes(attrs, recAttrs);
     if (!s || s.score < minScore) continue;
     out.push(
       publicRecord(r, {
         score: Math.round(s.score * 100) / 100,
         comparedCount: s.compared,
         matchedFields: s.matchedFields,
-      })
+        comparison: compareAttributes(attrs, recAttrs),
+      }, viewerId)
     );
   }
   out.sort((x, y) => y.score - x.score);
   return out.slice(0, limit);
+}
+
+async function findMatches(attributes, { minScore, limit = 5, imageUrls = [], viewerId = '' } = {}) {
+  const attrs = cleanAttrs(attributes);
+  if (Object.keys(attrs).length < MIN_ATTRS_COMPARED && !imageUrls.length) return [];
+  const records = await loadOnlineReports();
+  await ensureVisionMany(Report, records, 6); // read record images once, cached
+  return rankMatches(records, attrs, minScore, limit, imageUrls, viewerId);
 }
 
 // ───────────────────────────────────────────────────────────────
@@ -399,7 +560,7 @@ app.post('/api/generate-image', async (req, res) => {
 // ───────────────────────────────────────────────────────────────
 //  ROUTE: Criminal sketch generation  (+ auto-save + match check)
 // ───────────────────────────────────────────────────────────────
-app.post('/api/generate-sketch', async (req, res) => {
+app.post('/api/generate-sketch', requireUser, async (req, res) => {
   try {
     console.log('\n📨 POST /api/generate-sketch');
 
@@ -430,24 +591,37 @@ app.post('/api/generate-sketch', async (req, res) => {
 
     const imageUrl = await callImageAPI(finalPrompt, '1024x1024', 'sketch');
 
-    // ── Auto-save + match against previous records.
+    // ── Auto-save (per user) + match against ONLINE records.
     //    A failure here must never lose the generated sketch.
     let sketchId = null;
     let matches = [];
+    let sameCount = 1;
     try {
+      const desc = clip(description, 3000);
+      const extra = clip(additionalPrompt, 2000);
+      const signature = sketchSignature({ attributes: attrs, description: desc, additionalPrompt: extra });
+      const before = await SavedSketch.countDocuments({ ownerId: req.user.id, signature });
+      sameCount = before + 1;
+
       const saved = await SavedSketch.create({
+        ownerId: req.user.id,
+        ownerName: req.user.name,
+        signature,
         imageUrl,
         attributes: attrs,
-        description: clip(description, 3000),
-        additionalPrompt: clip(additionalPrompt, 2000),
+        description: desc,
+        additionalPrompt: extra,
       });
       sketchId = String(saved._id);
 
-      matches = await findMatches(attrs, { minScore: SKETCH_MATCH_MIN_SCORE, limit: 5 });
+      await ensureVision(SavedSketch, saved);
+      matches = await findMatches(effectiveAttrs(saved), {
+        minScore: SKETCH_MATCH_MIN_SCORE, limit: 5, imageUrls: [imageUrl], viewerId: req.user.id,
+      });
       if (matches.length) {
         await SavedSketch.updateOne({ _id: saved._id }, { topMatchScore: matches[0].score });
       }
-      console.log(`💾 Sketch saved (${sketchId}), ${matches.length} possible match(es)`);
+      console.log(`💾 Sketch saved (${sketchId}) for ${req.user.name}, ${matches.length} possible match(es)`);
     } catch (dbErr) {
       console.error('⚠️ Auto-save / match failed:', dbErr.message);
     }
@@ -457,6 +631,8 @@ app.post('/api/generate-sketch', async (req, res) => {
       imageUrl,
       sketchId,
       matches,
+      sameCount,
+      alreadySaved: sameCount > 1,
       promptUsed: finalPrompt,
       message: 'Forensic sketch generated successfully',
     });
@@ -472,63 +648,249 @@ app.post('/api/generate-sketch', async (req, res) => {
 });
 
 // ───────────────────────────────────────────────────────────────
-//  SAVED SKETCHES
+//  PHOTO / IMAGE READING  (AI only DESCRIBES visible features;
+//  it never identifies anyone)
 // ───────────────────────────────────────────────────────────────
-app.get('/api/saved-sketches', async (_req, res) => {
+async function describeImageSource(src) {
+  const OPENAI_KEY = process.env.OPENAI_API_KEY;
+  if (!OPENAI_KEY) throw new Error('OPENAI_API_KEY is not set in .env file');
+
+  const system =
+    'You describe the visible physical features of a face in an image for a police composite database. ' +
+    'Never identify or name the person. Answer with ONE JSON object only. ' +
+    'Use ONLY these keys and, for each key, ONLY one of the listed values. ' +
+    'Leave out any key you cannot judge reliably from the image.\n' +
+    JSON.stringify(ATTR_OPTIONS);
+
+  const r = await axios.post(
+    'https://api.openai.com/v1/chat/completions',
+    {
+      model: process.env.VISION_MODEL || 'gpt-4o-mini',
+      response_format: { type: 'json_object' },
+      max_tokens: 600,
+      messages: [
+        { role: 'system', content: system },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Describe the visible facial and physical features as JSON.' },
+            { type: 'image_url', image_url: { url: src } },
+          ],
+        },
+      ],
+    },
+    {
+      headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'Content-Type': 'application/json' },
+      timeout: 60_000,
+    }
+  );
+
+  const text = r.data?.choices?.[0]?.message?.content || '{}';
+  return cleanAttrs(JSON.parse(text));
+}
+
+const describePhoto = (base64, mimeType) =>
+  describeImageSource(`data:${mimeType};base64,${base64}`);
+
+/** deep = force a fresh AI read of the sketch image. */
+async function sketchAttributes(sketch, deep) {
+  if (deep && sketch.imageUrl) {
+    try {
+      const seen = await describeImageSource(sketch.imageUrl);
+      await SavedSketch.updateOne({ _id: sketch._id }, { visionAttributes: seen, visionDone: true });
+      sketch.visionAttributes = seen;
+      sketch.visionDone = true;
+    } catch (e) {
+      console.error('⚠️ Sketch image analysis failed:', e.message);
+    }
+  } else {
+    await ensureVision(SavedSketch, sketch);
+  }
+  return effectiveAttrs(sketch);
+}
+
+// ───────────────────────────────────────────────────────────────
+//  SAVED SKETCHES  (own sketches only, identical ones grouped)
+// ───────────────────────────────────────────────────────────────
+
+// List: one entry per group of identical sketches, with live match status.
+// Optional: ?onlyMatched=true returns only groups that have a match.
+app.get('/api/saved-sketches', requireUser, async (req, res) => {
   try {
-    const list = await SavedSketch.find().sort({ createdAt: -1 }).limit(200).lean();
-    res.json({
-      success: true,
-      sketches: list.map((s) => ({
+    const viewer = req.user.id;
+    const [list, records] = await Promise.all([
+      SavedSketch.find({ ownerId: viewer }).sort({ createdAt: -1 }).limit(200).lean(),
+      loadOnlineReports(),
+    ]);
+    const groups = groupSketches(list);
+
+    await Promise.all([
+      ensureVisionMany(Report, records, 6),
+      ensureVisionMany(SavedSketch, groups.map((g) => g[0]), 6),
+    ]);
+
+    let sketches = groups.map((g) => {
+      const s = g[0];
+      const attrs = effectiveAttrs(s);
+      const matches = rankMatches(
+        records, attrs, SKETCH_MATCH_MIN_SCORE, 10, g.map((x) => x.imageUrl), viewer
+      );
+      const top = matches[0];
+      return {
         id: String(s._id),
+        count: g.length,
+        images: g.map((x) => x.imageUrl).slice(0, 30),                                  // identical sketches grouped
+        // images: g.map((x) => x.imageUrl).slice(0, 6),
         imageUrl: s.imageUrl,
-        attributes: s.attributes || {},
+        attributes: attrs,
         description: s.description || '',
         additionalPrompt: s.additionalPrompt || '',
-        topMatchScore: s.topMatchScore || 0,
+        topMatchScore: top ? top.score : 0,
+        matchCount: matches.length,
+        topMatch: top ? { ...top, comparison: undefined } : null,
         createdAt: s.createdAt,
-      })),
+      };
+    });
+
+    if (toBool(req.query.onlyMatched)) sketches = sketches.filter((s) => s.matchCount > 0);
+    res.json({ success: true, sketches });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// All matching records (full details + crime scene) for one sketch group.
+// ?deep=true also reads the sketch image with the vision model.
+app.get('/api/saved-sketches/:id/matches', requireUser, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, error: 'Invalid sketch id' });
+    }
+    const viewer = req.user.id;
+    const s = await SavedSketch.findOne({ _id: req.params.id, ownerId: viewer }).lean();
+    if (!s) return res.status(404).json({ success: false, error: 'Sketch not found' });
+
+    const sig = s.signature || sketchSignature(s);
+    const mine = await SavedSketch.find({ ownerId: viewer }).limit(200).lean();
+    const same = mine.filter((x) => (x.signature || sketchSignature(x)) === sig);
+
+    const attrs = await sketchAttributes(s, toBool(req.query.deep));
+    const matches = await findMatches(attrs, {
+      minScore: SKETCH_MATCH_MIN_SCORE, limit: 10,
+      imageUrls: same.map((x) => x.imageUrl), viewerId: viewer,
+    });
+
+    await SavedSketch.updateMany(
+      { _id: { $in: same.map((x) => x._id) } },
+      { topMatchScore: matches.length ? matches[0].score : 0 }
+    );
+
+    res.json({
+      success: true,
+      sketchId: String(s._id),
+      sketchImageUrl: s.imageUrl,
+      sketchAttributes: attrs,
+      groupCount: same.length,
+      matchCount: matches.length,
+      matches,
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Re-check one saved sketch against the records (they may have grown).
-app.get('/api/saved-sketches/:id/matches', async (req, res) => {
+// One matched record in full, compared attribute by attribute with the sketch.
+app.get('/api/saved-sketches/:id/matches/:recordId', requireUser, async (req, res) => {
+  try {
+    const { id, recordId } = req.params;
+    if (!mongoose.isValidObjectId(id) || !mongoose.isValidObjectId(recordId)) {
+      return res.status(400).json({ success: false, error: 'Invalid id' });
+    }
+    const [s, r] = await Promise.all([
+      SavedSketch.findOne({ _id: id, ownerId: req.user.id }).lean(),
+      Report.findOne({ _id: recordId, isOnline: true }).lean(),
+    ]);
+    if (!s) return res.status(404).json({ success: false, error: 'Sketch not found' });
+    if (!r) return res.status(404).json({ success: false, error: 'Record not found' });
+
+    await Promise.all([ensureVision(SavedSketch, s), ensureVision(Report, r)]);
+    const sketchAttrs = effectiveAttrs(s);
+    const recAttrs = effectiveAttrs(r);
+    const identical = imageKey(s.imageUrl) === imageKey(r.imageUrl);
+    const sc = scoreAttributes(sketchAttrs, recAttrs);
+    res.json({
+      success: true,
+      sketch: { id: String(s._id), imageUrl: s.imageUrl, attributes: sketchAttrs },
+      record: publicRecord(r, {
+        score: identical ? 1 : sc ? Math.round(sc.score * 100) / 100 : 0,
+        matchedFields: identical ? ['Identical image'] : sc ? sc.matchedFields : [],
+        comparison: compareAttributes(sketchAttrs, recAttrs),
+      }, req.user.id),
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Deletes the sketch AND the identical copies grouped with it (own sketches only).
+app.delete('/api/saved-sketches/:id', requireUser, async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, error: 'Invalid sketch id' });
     }
-    const s = await SavedSketch.findById(req.params.id).lean();
+    const s = await SavedSketch.findOne({ _id: req.params.id, ownerId: req.user.id }).lean();
     if (!s) return res.status(404).json({ success: false, error: 'Sketch not found' });
 
-    const matches = await findMatches(s.attributes, { minScore: SKETCH_MATCH_MIN_SCORE, limit: 5 });
-    res.json({ success: true, matches });
+    const sig = s.signature || sketchSignature(s);
+    const mine = await SavedSketch.find({ ownerId: req.user.id }).limit(200).lean();
+    const ids = mine
+      .filter((x) => (x.signature || sketchSignature(x)) === sig)
+      .map((x) => x._id);
+    await SavedSketch.deleteMany({ _id: { $in: ids } });
+    res.json({ success: true, deleted: ids.length, message: 'Sketch deleted' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.delete('/api/saved-sketches/:id', async (req, res) => {
+// One-off helper: read the images of records / sketches that have no
+// attributes yet (so matching works for old data). Needs ADMIN_KEY in .env.
+//   POST /api/backfill-vision      header: x-admin-key: <ADMIN_KEY>
+app.post('/api/backfill-vision', async (req, res) => {
   try {
-    if (!mongoose.isValidObjectId(req.params.id)) {
-      return res.status(400).json({ success: false, error: 'Invalid sketch id' });
+    const key = process.env.ADMIN_KEY;
+    if (!key || req.headers['x-admin-key'] !== key) {
+      return res.status(403).json({ success: false, error: 'Set ADMIN_KEY in .env and send it as x-admin-key.' });
     }
-    await SavedSketch.deleteOne({ _id: req.params.id });
-    res.json({ success: true, message: 'Sketch deleted' });
+    const [reports, sketches] = await Promise.all([
+      Report.find({ visionDone: { $ne: true } }).limit(20).lean(),
+      SavedSketch.find({ visionDone: { $ne: true } }).limit(20).lean(),
+    ]);
+    await Promise.all([
+      ensureVisionMany(Report, reports, 20),
+      ensureVisionMany(SavedSketch, sketches, 20),
+    ]);
+    res.json({
+      success: true,
+      reportsProcessed: reports.filter((d) => d.visionDone).length,
+      sketchesProcessed: sketches.filter((d) => d.visionDone).length,
+      note: 'Call again until both counts are 0 / nothing is left.',
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
 // ───────────────────────────────────────────────────────────────
-//  CRIMINAL RECORDS  (only reports with Online = true are listed)
+//  RECORDS
+//    default      → approved (Online) records of everyone
+//    ?mine=true   → only MY reports, approved or pending
 // ───────────────────────────────────────────────────────────────
-// GET /api/records?gender=Male&ageGroup=Adult…&q=text&page=1&limit=30
-app.get('/api/records', async (req, res) => {
+// GET /api/records?gender=Male&ageGroup=Adult…&q=text&mine=true&page=1&limit=30
+app.get('/api/records', requireUser, async (req, res) => {
   try {
-    const filter = { isOnline: true };
+    const mine = toBool(req.query.mine);
+    const filter = mine ? { ownerId: req.user.id } : { isOnline: true };
 
     for (const key of Object.keys(ATTR_LABELS)) {
       const v = req.query[key];
@@ -544,6 +906,8 @@ app.get('/api/records', async (req, res) => {
       filter.$or = [
         { caseNumber: rx }, { station: rx }, { externalCase: rx },
         { description: rx }, { additionalPrompt: rx }, { notes: rx },
+        { crimeScene: rx }, { crimeType: rx }, { crimeDetails: rx },
+        { ownerName: rx },
       ];
     }
 
@@ -555,40 +919,65 @@ app.get('/api/records', async (req, res) => {
       Report.countDocuments(filter),
     ]);
 
-    res.json({ success: true, total, page, records: records.map((r) => publicRecord(r)) });
+    res.json({
+      success: true, total, page,
+      records: records.map((r) => publicRecord(r, {}, req.user.id)),
+    });
   } catch (err) {
     console.error('❌ /api/records error:', err.message);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.get('/api/records/:id', async (req, res) => {
+// A record opens if it is approved, or if it is your own report.
+app.get('/api/records/:id', requireUser, async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, error: 'Invalid record id' });
     }
     const r = await Report.findById(req.params.id).lean();
-    if (!r || (MATCH_ONLY_ONLINE && !r.isOnline)) {
+    if (!r || (!r.isOnline && r.ownerId !== req.user.id)) {
       return res.status(404).json({ success: false, error: 'Record not found' });
     }
-    res.json({ success: true, record: publicRecord(r) });
+    res.json({ success: true, record: publicRecord(r, {}, req.user.id) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Turn a report Online/Offline later. Needs the case number as a simple guard.
-app.patch('/api/records/:id/online', async (req, res) => {
+// Other approved records that look like this one.
+app.get('/api/records/:id/similar', requireUser, async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, error: 'Invalid record id' });
     }
-    const { isOnline, caseNumber } = req.body || {};
-    const r = await Report.findById(req.params.id);
-    if (!r || r.caseNumber !== String(caseNumber || '')) {
-      return res.status(404).json({ success: false, error: 'Record not found or case number mismatch' });
+    const r = await Report.findById(req.params.id).lean();
+    if (!r || (!r.isOnline && r.ownerId !== req.user.id)) {
+      return res.status(404).json({ success: false, error: 'Record not found' });
     }
-    r.isOnline = toBool(isOnline);
+    const others = (await loadOnlineReports()).filter((x) => String(x._id) !== String(r._id));
+    await ensureVisionMany(Report, [r, ...others], 6);
+    const matches = rankMatches(others, effectiveAttrs(r), SKETCH_MATCH_MIN_SCORE, 5, [], req.user.id);
+    res.json({ success: true, matches });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// APPROVE / un-approve a report (admin only).
+//   PATCH /api/records/:id/online   header: x-admin-key   body: { "isOnline": true }
+app.patch('/api/records/:id/online', async (req, res) => {
+  try {
+    const key = process.env.ADMIN_KEY;
+    if (!key || req.headers['x-admin-key'] !== key) {
+      return res.status(403).json({ success: false, error: 'Admin key required (x-admin-key).' });
+    }
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, error: 'Invalid record id' });
+    }
+    const r = await Report.findById(req.params.id);
+    if (!r) return res.status(404).json({ success: false, error: 'Record not found' });
+    r.isOnline = toBool((req.body || {}).isOnline);
     await r.save();
     res.json({ success: true, isOnline: r.isOnline });
   } catch (err) {
@@ -598,49 +987,9 @@ app.patch('/api/records/:id/online', async (req, res) => {
 
 // ───────────────────────────────────────────────────────────────
 //  PHOTO MATCH  – upload a photo, find similar records
-//  The AI only DESCRIBES visible features (it does not identify
-//  anyone); those features are compared with saved reports.
-//  The photo itself is not stored.
+//  The photo itself is not stored. (Not used by the records screen any more.)
 // ───────────────────────────────────────────────────────────────
-async function describePhoto(base64, mimeType) {
-  const OPENAI_KEY = process.env.OPENAI_API_KEY;
-  if (!OPENAI_KEY) throw new Error('OPENAI_API_KEY is not set in .env file');
-
-  const system =
-    'You describe the visible physical features of a face in a photo for a police composite database. ' +
-    'Never identify or name the person. Answer with ONE JSON object only. ' +
-    'Use ONLY these keys and, for each key, ONLY one of the listed values. ' +
-    'Leave out any key you cannot judge reliably from the photo.\n' +
-    JSON.stringify(ATTR_OPTIONS);
-
-  const r = await axios.post(
-    'https://api.openai.com/v1/chat/completions',
-    {
-      model: process.env.VISION_MODEL || 'gpt-4o-mini',
-      response_format: { type: 'json_object' },
-      max_tokens: 600,
-      messages: [
-        { role: 'system', content: system },
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: 'Describe the visible facial and physical features as JSON.' },
-            { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}` } },
-          ],
-        },
-      ],
-    },
-    {
-      headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'Content-Type': 'application/json' },
-      timeout: 60_000,
-    }
-  );
-
-  const text = r.data?.choices?.[0]?.message?.content || '{}';
-  return cleanAttrs(JSON.parse(text));
-}
-
-app.post('/api/match-photo', async (req, res) => {
+app.post('/api/match-photo', requireUser, async (req, res) => {
   try {
     console.log('\n📨 POST /api/match-photo');
     const { imageBase64, mimeType = 'image/jpeg' } = req.body || {};
@@ -667,7 +1016,9 @@ app.post('/api/match-photo', async (req, res) => {
       return res.status(422).json({ success: false, error: 'Not enough facial features could be read from this photo.' });
     }
 
-    const matches = await findMatches(attributes, { minScore: PHOTO_MATCH_MIN_SCORE, limit: 10 });
+    const matches = await findMatches(attributes, {
+      minScore: PHOTO_MATCH_MIN_SCORE, limit: 10, viewerId: req.user.id,
+    });
     res.json({ success: true, attributes, matches });
   } catch (err) {
     console.error('❌ /api/match-photo error:', err.message);
@@ -692,11 +1043,46 @@ function createMailTransporter() {
   });
 }
 
-// ⬇⬇⬇  PASTE YOUR EXISTING  buildReportEmailHtml(d)  AND  ⬇⬇⬇
-// ⬇⬇⬇  buildReportEmailText(d)  FUNCTIONS HERE, UNCHANGED  ⬇⬇⬇
-// (They only use the `d` object built below, which has the same shape as before.)
-// function buildReportEmailHtml(d) { … }
-// function buildReportEmailText(d) { … }
+// ⬇⬇⬇  REPLACE THESE TWO SIMPLE FUNCTIONS WITH YOUR EXISTING  ⬇⬇⬇
+// ⬇⬇⬇  buildReportEmailHtml(d) AND buildReportEmailText(d)     ⬇⬇⬇
+// (They only use the `d` object built in /api/submit-report.)
+function buildReportEmailHtml(d) {
+  const rows = d.attrList
+    .map(([k, v]) => `<tr><td style="padding:4px 10px;color:#666">${escapeHtml(k)}</td><td style="padding:4px 10px"><b>${escapeHtml(v)}</b></td></tr>`)
+    .join('');
+  return `
+  <div style="font-family:Arial,sans-serif;max-width:620px;margin:auto">
+    <h2 style="color:#0b3d91">FaceTrace – Composite Sketch Report</h2>
+    <p><b>Case:</b> ${escapeHtml(d.caseNo)}<br><b>Submitted:</b> ${escapeHtml(d.submittedAt)}<br><b>Submitted by:</b> @${escapeHtml(d.username)}</p>
+    <img src="cid:facetrace-sketch" alt="Composite sketch" style="max-width:100%;border:1px solid #ccc"/>
+    <h3>Reporter</h3>
+    <p>${escapeHtml(d.reporterName)} ${d.reporterContact ? '(' + escapeHtml(d.reporterContact) + ')' : ''}<br>
+    Station: ${escapeHtml(d.station || '-')}<br>External case: ${escapeHtml(d.externalCase || '-')}</p>
+    <h3>Crime scene</h3>
+    <p>${escapeHtml(d.crimeScene || '-')} ${d.crimeType ? '· ' + escapeHtml(d.crimeType) : ''}<br>${escapeHtml(d.crimeDetails || '')}</p>
+    <h3>Features</h3><table>${rows}</table>
+    <h3>Notes</h3><p>${escapeHtml(d.notes || '-')}</p>
+  </div>`;
+}
+
+function buildReportEmailText(d) {
+  return [
+    `FaceTrace – Composite Sketch Report`,
+    `Case: ${d.caseNo}`,
+    `Submitted: ${d.submittedAt}`,
+    `Submitted by: @${d.username}`,
+    `Reporter: ${d.reporterName} ${d.reporterContact || ''}`,
+    `Station: ${d.station || '-'}`,
+    `External case: ${d.externalCase || '-'}`,
+    `Crime scene: ${d.crimeScene || '-'} ${d.crimeType || ''}`,
+    `Crime details: ${d.crimeDetails || '-'}`,
+    '',
+    ...d.attrList.map(([k, v]) => `${k}: ${v}`),
+    '',
+    `Notes: ${d.notes || '-'}`,
+  ].join('\n');
+}
+// ⬆⬆⬆  END OF REPLACEABLE EMAIL TEMPLATE FUNCTIONS  ⬆⬆⬆
 
 // Rate limit: 5 reports / 10 minutes / IP
 const reportHits = new Map();
@@ -715,9 +1101,9 @@ function reportRateLimited(req) {
 }
 
 // ───────────────────────────────────────────────────────────────
-//  ROUTE: Submit report  → saved in DB first, then e-mailed
+//  ROUTE: Submit report  → saved in DB first (pending approval), then e-mailed
 // ───────────────────────────────────────────────────────────────
-app.post('/api/submit-report', async (req, res) => {
+app.post('/api/submit-report', requireUser, async (req, res) => {
   try {
     console.log('\n📨 POST /api/submit-report');
 
@@ -727,7 +1113,6 @@ app.post('/api/submit-report', async (req, res) => {
 
     const {
       imageUrl,
-      reporterName = '',
       reporterContact = '',
       station = '',
       externalCase = '',
@@ -735,34 +1120,61 @@ app.post('/api/submit-report', async (req, res) => {
       attributes = {},
       description = '',
       additionalPrompt = '',
-      isOnline = false, // Online switch – default false
+      crimeScene = '',
+      crimeType = '',
+      crimeDate = '',
+      crimeDetails = '',
     } = req.body || {};
 
     if (!imageUrl || typeof imageUrl !== 'string' || !isAllowedImageUrl(imageUrl)) {
       return res.status(400).json({ success: false, error: 'A valid sketch image URL is required.' });
     }
-    if (!String(reporterName).trim()) {
-      return res.status(400).json({ success: false, error: 'Reporter name is required.' });
-    }
 
     const caseNo = makeCaseNumber();
     const attrs = cleanAttrs(attributes);
+    const signature = sketchSignature({
+      attributes: attrs,
+      description: clip(description, 3000),
+      additionalPrompt: clip(additionalPrompt, 2000),
+    });
 
-    // 1) SAVE IN DATABASE
+    // Same sketch already reported by this user?
+    const dup = await Report.findOne({
+      ownerId: req.user.id,
+      $or: [{ imageUrl }, { signature }],
+    }).lean();
+    if (dup) {
+      return res.status(409).json({
+        success: false,
+        alreadyReported: true,
+        caseNumber: dup.caseNumber,
+        approved: !!dup.isOnline,
+        error: `Already reported by you (Case ${dup.caseNumber}, ${dup.isOnline ? 'approved' : 'pending approval'}).`,
+      });
+    }
+
+    // 1) SAVE IN DATABASE – always pending until an admin approves it
     const report = await Report.create({
       caseNumber: caseNo,
       imageUrl,
       attributes: attrs,
+      signature,
       description: clip(description, 3000),
       additionalPrompt: clip(additionalPrompt, 2000),
-      reporterName: clip(reporterName, 120),
+      ownerId: req.user.id,
+      ownerName: req.user.name,
+      reporterName: req.user.name,
       reporterContact: clip(reporterContact, 120),
       station: clip(station, 160),
       externalCase: clip(externalCase, 80),
       notes: clip(notes, 2000),
-      isOnline: toBool(isOnline),
+      crimeScene: clip(crimeScene, 200),
+      crimeType: clip(crimeType, 80),
+      crimeDate: toDateOrUndefined(crimeDate),
+      crimeDetails: clip(crimeDetails, 3000),
+      isOnline: false,
     });
-    console.log(`💾 Report ${caseNo} saved (online: ${report.isOnline})`);
+    console.log(`💾 Report ${caseNo} saved by ${req.user.name} (pending approval)`);
 
     // 2) E-MAIL IT (a mail problem must not lose the saved report)
     let emailSent = false;
@@ -792,6 +1204,7 @@ app.post('/api/submit-report', async (req, res) => {
 
       const data = {
         caseNo, fileName, submittedAt,
+        username: req.user.name,
         reporterName: report.reporterName,
         reporterContact: report.reporterContact,
         station: report.station,
@@ -799,6 +1212,9 @@ app.post('/api/submit-report', async (req, res) => {
         notes: report.notes,
         description: report.description,
         additionalPrompt: report.additionalPrompt,
+        crimeScene: report.crimeScene,
+        crimeType: report.crimeType,
+        crimeDetails: report.crimeDetails,
         attrList,
       };
 
@@ -829,6 +1245,8 @@ app.post('/api/submit-report', async (req, res) => {
       success: true,
       caseNumber: caseNo,
       isOnline: report.isOnline,
+      approved: report.isOnline,
+      submittedBy: req.user.name,
       emailSent,
       ...(emailError ? { emailError } : {}),
       message: emailSent ? 'Report saved and e-mailed' : 'Report saved (e-mail could not be sent)',
@@ -859,7 +1277,6 @@ app.get('/api/health', (_req, res) => {
     cloudinaryConfigured: !!(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY),
     emailConfigured: !!(SMTP_USER && SMTP_PASS),
     dbState: mongoose.connection.readyState, // 1 = connected
-    matchOnlyOnline: MATCH_ONLY_ONLINE,
     modelsToTry: IMAGE_MODELS,
   });
 });
@@ -888,11 +1305,11 @@ if (process.env.VERCEL) {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`✅ Server running on port ${PORT}`);
     console.log(`📡 Health   : GET   /api/health`);
+    console.log(`👤 Me       : GET   /api/me`);
     console.log(`🖼️  Sketch   : POST  /api/generate-sketch   (auto-saves + matches)`);
     console.log(`🚔 Report   : POST  /api/submit-report     (saves in DB + e-mail)`);
-    console.log(`📁 Records  : GET   /api/records , /api/records/:id`);
-    console.log(`📷 Photo    : POST  /api/match-photo`);
-    console.log(`💾 Sketches : GET   /api/saved-sketches`);
+    console.log(`📁 Records  : GET   /api/records[?mine=true] , /api/records/:id`);
+    console.log(`💾 Sketches : GET   /api/saved-sketches , /:id/matches , /:id/matches/:recordId`);
     console.log('');
   });
 }
