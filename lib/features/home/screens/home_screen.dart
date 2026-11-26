@@ -7,9 +7,10 @@
 //    • _Shimmer            (skeleton loading widget)
 //    • _RadarPainter       (header radar animation)
 //    • _GridPatternPainter (card background pattern)
-//    • HomeScreen          (AI image generator + animated sketch card)
-//    • CriminalSketchScreen (full forensic sketch with voice, attrs, Node API)
-//    • _ReportSheet        (Submit Report form)
+//    • HomeScreen          (match alerts + AI image generator + animated sketch card)
+//    • CriminalSketchScreen (full forensic sketch with voice, attrs, Node API,
+//                            match result + "already reported by you")
+//    • _ReportSheet        (Submit Report form – username is added automatically)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import 'dart:async';
@@ -27,20 +28,14 @@ import 'package:share_plus/share_plus.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import '../../../constants/global_variables.dart';
 import '../../../constants/utils.dart';
+import '../../../constants/ft_core.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  SERVER CONFIG  ← change host/port here only
+//  SERVER CONFIG  ← host/port now comes from FtServer (ft_core.dart)
 // ─────────────────────────────────────────────────────────────────────────────
 class _Server {
-  /// Base URL of your Node.js backend.
-  /// • Android emulator  → 'http://10.0.2.2:9000'
-  /// • iOS simulator     → 'http://127.0.0.1:9000'
-  /// • Physical device   → 'http://<your-local-ip>:9000'
-  static const baseUrl = 'http://192.168.0.109:7000';
-
+  static const baseUrl = FtServer.baseUrl;
   static Uri generateImage() => Uri.parse('$baseUrl/api/generate-image');
-  static Uri generateSketch() => Uri.parse('$baseUrl/api/generate-sketch');
-  static Uri submitReport() => Uri.parse('$baseUrl/api/submit-report');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -222,6 +217,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   bool _isLoaded = false, _isGenerating = false;
   final _screenshotCtrl = ScreenshotController();
 
+  // ── my sketches that match a criminal record (shown at the top) ─────────────
+  List<Map<String, dynamic>> _alerts = [];
+
   late final AnimationController _radarCtrl =
       AnimationController(vsync: this, duration: const Duration(seconds: 3))..repeat();
   late final AnimationController _entryCtrl =
@@ -235,11 +233,26 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   void initState() {
     super.initState();
     Future.delayed(const Duration(milliseconds: 150), () => _entryCtrl.forward());
+    _loadUser();
+    _loadAlerts();
   }
   @override
   void dispose() {
     _radarCtrl.dispose(); _entryCtrl.dispose(); _textCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadUser() async {
+    await FtSession.loadName();
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadAlerts() async {
+    try {
+      final body = await FtApi.get('/api/saved-sketches', {'onlyMatched': 'true'});
+      if (!mounted) return;
+      setState(() => _alerts = FtApi.list(body['sketches']));
+    } catch (_) {/* silent – the card just stays hidden */}
   }
 
   void _snack(String msg) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -260,30 +273,30 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     } catch (e) { _snack('Share failed: $e'); }
   }
 
-Future<void> _downloadImage() async {
-  if (!(await Permission.storage.request()).isGranted) { 
-    _snack('Permission denied'); 
-    return; 
+  Future<void> _downloadImage() async {
+    if (!(await Permission.storage.request()).isGranted) {
+      _snack('Permission denied');
+      return;
+    }
+
+    final dir = await getExternalStorageDirectory();
+    final folder = Directory('${dir?.path}/FaceTrace');
+    final fname = 'facetrace_${DateTime.now().millisecondsSinceEpoch}.png';
+
+    if (!await folder.exists()) await folder.create(recursive: true);
+
+    await _screenshotCtrl.captureAndSave(
+      folder.path,
+      delay: const Duration(milliseconds: 100),
+      fileName: fname,
+      pixelRatio: 2.0
+    );
+
+    // Notify that an image was saved
+    HomeScreenStateManager.notifyImageSaved();
+
+    _snack('✓ Image saved to FaceTrace folder');
   }
-  
-  final dir = await getExternalStorageDirectory();
-  final folder = Directory('${dir?.path}/FaceTrace');
-  final fname = 'facetrace_${DateTime.now().millisecondsSinceEpoch}.png';
-  
-  if (!await folder.exists()) await folder.create(recursive: true);
-  
-  await _screenshotCtrl.captureAndSave(
-    folder.path,
-    delay: const Duration(milliseconds: 100), 
-    fileName: fname, 
-    pixelRatio: 2.0
-  );
-  
-  // Notify that an image was saved
-  HomeScreenStateManager.notifyImageSaved();
-  
-  _snack('✓ Image saved to FaceTrace folder');
-}
 
   @override
   Widget build(BuildContext context) {
@@ -291,26 +304,32 @@ Future<void> _downloadImage() async {
       backgroundColor: _C.bg,
       body: Column(children: [
         _buildHeader(),
-        Expanded(child: SingleChildScrollView(
-          physics: const BouncingScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
-          child: AnimatedBuilder(
-            animation: _entryCtrl,
-            builder: (_, child) => Opacity(opacity: _entryFade.value,
-              child: Transform.translate(
-                  offset: Offset(0, _entrySlide.value), child: child)),
-            child: Column(children: [
-              const SizedBox(height: 16),
-              _buildSketchCard(),
-              const SizedBox(height: 20),
-              _buildDivider('IMAGE GENERATOR', 'تصویر ساز'),
-              const SizedBox(height: 16),
-              _buildPromptRow(),
-              const SizedBox(height: 12),
-              _buildGenerateButton(),
-              const SizedBox(height: 16),
-              _buildResultArea(),
-            ]),
+        Expanded(child: RefreshIndicator(
+          color: _C.blue,
+          backgroundColor: _C.card,
+          onRefresh: _loadAlerts,
+          child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
+            child: AnimatedBuilder(
+              animation: _entryCtrl,
+              builder: (_, child) => Opacity(opacity: _entryFade.value,
+                child: Transform.translate(
+                    offset: Offset(0, _entrySlide.value), child: child)),
+              child: Column(children: [
+                const SizedBox(height: 16),
+                _buildMatchAlerts(),
+                _buildSketchCard(),
+                const SizedBox(height: 20),
+                _buildDivider('IMAGE GENERATOR', 'تصویر ساز'),
+                const SizedBox(height: 16),
+                _buildPromptRow(),
+                const SizedBox(height: 12),
+                _buildGenerateButton(),
+                const SizedBox(height: 16),
+                _buildResultArea(),
+              ]),
+            ),
           ),
         )),
       ]),
@@ -343,12 +362,26 @@ Future<void> _downloadImage() async {
           const Text('AI FORENSIC SYSTEM  •  فرانزک سسٹم',
               style: TextStyle(color: _C.textMuted, fontSize: 9,
                   letterSpacing: 2, fontWeight: FontWeight.w500)),
+          // logged-in account – so two accounts can't be mixed up
+          if (FtSession.name.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 3),
+              child: Row(children: [
+                const Icon(Icons.person_rounded, color: _C.cyan, size: 10),
+                const SizedBox(width: 3),
+                Text('@${FtSession.name}',
+                    style: const TextStyle(color: _C.cyan, fontSize: 10,
+                        fontWeight: FontWeight.w700)),
+              ]),
+            ),
         ])),
         GestureDetector(
           onTap: () {
             setState(() { _isLoaded = false; _image = ''; });
             _textCtrl.clear();
             HapticFeedback.lightImpact();
+            _loadUser();
+            _loadAlerts();
           },
           child: Container(
             width: 38, height: 38,
@@ -362,13 +395,38 @@ Future<void> _downloadImage() async {
     )),
   );
 
+   // ── Matched sketch GROUPS: all identical sketches scroll left/right in one
+  //    card (×N badge); tap any picture → full matched-record info ─────────────
+  Widget _buildMatchAlerts() {
+    if (_alerts.isEmpty) return const SizedBox.shrink();
+    final shown = _alerts.take(5).toList();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          const Icon(Icons.notifications_active_rounded, color: _C.amber, size: 15),
+          const SizedBox(width: 6),
+          Text('MATCH ALERTS (${_alerts.length})',
+              style: const TextStyle(color: _C.amber, fontSize: 11,
+                  fontWeight: FontWeight.w800, letterSpacing: 1.5)),
+          const SizedBox(width: 8),
+          const Text('مماثلت کی اطلاع', style: _C.tsUrdu),
+        ]),
+        const SizedBox(height: 8),
+        ...shown.map<Widget>((a) => FtGroupMatchCard(sketch: a)),
+        if (_alerts.length > shown.length)
+          Text('+${_alerts.length - shown.length} more matched sketches in My Sketches',
+              style: const TextStyle(color: _C.textMuted, fontSize: 10)),
+      ]),
+    );
+  }
   Widget _buildSketchCard() => GestureDetector(
     onTap: () {
       HapticFeedback.mediumImpact();
       Navigator.push(context, PageRouteBuilder(
         pageBuilder: (_, a, __) => FadeTransition(opacity: a, child: const CriminalSketchScreen()),
         transitionDuration: const Duration(milliseconds: 400),
-      ));
+      )).then((_) => _loadAlerts()); // refresh match alerts when coming back
     },
     child: Container(
       decoration: BoxDecoration(
@@ -655,6 +713,10 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
   double _progress = 0;
   String _statusMsg = '';
 
+  // ── match result of the last generated sketch ───────────────────────────────
+  List<Map<String, dynamic>> _matches = [];
+  int _sameCount = 1;                   // >1 = same sketch already saved (grouped)
+
   late final AnimationController _pulseCtrl =
       AnimationController(vsync: this, duration: const Duration(milliseconds: 800))..repeat(reverse: true);
   late final Animation<double> _pulseAnim =
@@ -914,11 +976,12 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
     return attrs;
   }
 
-  // ── Calls Node.js POST /api/generate-sketch ─────────────────────────────────
+  // ── Calls Node.js POST /api/generate-sketch (sketch is saved for THIS user) ─
   Future<void> _generate() async {
     HapticFeedback.heavyImpact();
     setState(() {
       _isGenerating = true; _imageUrl = null; _errorMsg = null;
+      _matches = []; _sameCount = 1;
       _progress = 0; _statusMsg = 'Initializing AI systems…';
     });
 
@@ -940,44 +1003,33 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
     });
 
     try {
-      final res = await http.post(
-        _Server.generateSketch(),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'attributes':       _buildAttributes(),
-          'description':      _descCtrl.text.trim(),
-          'additionalPrompt': _promptCtrl.text.trim(),
-        }),
-      ).timeout(
-        const Duration(seconds: 100),
-        onTimeout: () => throw Exception('Request timed out after 100 seconds'),
-      );
+      final decoded = await FtApi.post('/api/generate-sketch', {
+        'attributes':       _buildAttributes(),
+        'description':      _descCtrl.text.trim(),
+        'additionalPrompt': _promptCtrl.text.trim(),
+      }, timeoutSec: 100);
 
-      debugPrint('📡 Server status: ${res.statusCode}');
-
-      final decoded = jsonDecode(res.body) as Map<String, dynamic>;
-
-      if (res.statusCode == 200 && decoded['success'] == true) {
-        final url = decoded['imageUrl'] as String;
-        if (!mounted) return;
-        setState(() { _imageUrl = url; _progress = 1.0; _statusMsg = 'Complete!'; });
-        _fadeCtrl.forward(from: 0);
-        HapticFeedback.heavyImpact();
-        Future.delayed(const Duration(milliseconds: 500), () {
-          if (mounted && _scrollCtrl.hasClients)
-            _scrollCtrl.animateTo(
-              _scrollCtrl.position.maxScrollExtent,
-              duration: const Duration(milliseconds: 600),
-              curve: Curves.easeOutCubic,
-            );
-        });
-      } else {
-        throw Exception(decoded['error'] ?? 'Generation failed (HTTP ${res.statusCode})');
-      }
+      final url = decoded['imageUrl'] as String;
+      if (!mounted) return;
+      setState(() {
+        _imageUrl = url; _progress = 1.0; _statusMsg = 'Complete!';
+        _matches = FtApi.list(decoded['matches']);
+        _sameCount = ((decoded['sameCount'] as num?) ?? 1).toInt();
+      });
+      _fadeCtrl.forward(from: 0);
+      HapticFeedback.heavyImpact();
+      Future.delayed(const Duration(milliseconds: 500), () {
+        if (mounted && _scrollCtrl.hasClients)
+          _scrollCtrl.animateTo(
+            _scrollCtrl.position.maxScrollExtent,
+            duration: const Duration(milliseconds: 600),
+            curve: Curves.easeOutCubic,
+          );
+      });
     } on Exception catch (e) {
       debugPrint('❌ Exception: $e');
       if (!mounted) return;
-      setState(() => _errorMsg = e.toString().replaceFirst('Exception: ', ''));
+      setState(() => _errorMsg = ftErr(e));
       HapticFeedback.vibrate();
     } catch (e) {
       debugPrint('❌ Unknown error: $e');
@@ -988,12 +1040,12 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
     }
   }
 
-  // ── Submit Report → Node.js POST /api/submit-report (e-mails the sketch) ────
+  // ── Submit Report → Node.js POST /api/submit-report (pending approval) ──────
   Future<void> _submitReport() async {
     if (_imageUrl == null || _isSubmitting) return;
     HapticFeedback.mediumImpact();
 
-    // Ask for reporter details first
+    // Ask for report details first (username is added automatically)
     final form = await showModalBottomSheet<Map<String, String>>(
       context: context,
       isScrollControlled: true,
@@ -1004,35 +1056,27 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
 
     setState(() => _isSubmitting = true);
     try {
-      final res = await http.post(
-        _Server.submitReport(),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'imageUrl':         _imageUrl,
-          'attributes':       _buildAttributes(),
-          'description':      _descCtrl.text.trim(),
-          'additionalPrompt': _promptCtrl.text.trim(),
-          'reporterName':     form['name'],
-          'reporterContact':  form['contact'],
-          'station':          form['station'],
-          'externalCase':     form['caseNo'],
-          'notes':            form['notes'],
-        }),
-      ).timeout(
-        const Duration(seconds: 90),
-        onTimeout: () => throw Exception('Request timed out. Please try again.'),
-      );
+      final decoded = await FtApi.post('/api/submit-report', {
+        'imageUrl':         _imageUrl,
+        'attributes':       _buildAttributes(),
+        'description':      _descCtrl.text.trim(),
+        'additionalPrompt': _promptCtrl.text.trim(),
+        'reporterContact':  form['contact'],
+        'station':          form['station'],
+        'externalCase':     form['caseNo'],
+        'notes':            form['notes'],
+        'crimeScene':       form['crimeScene'],
+        'crimeType':        form['crimeType'],
+        'crimeDetails':     form['crimeDetails'],
+      }, timeoutSec: 90);
 
-      final decoded = jsonDecode(res.body) as Map<String, dynamic>;
-
-      if (res.statusCode == 200 && decoded['success'] == true) {
-        HapticFeedback.heavyImpact();
-        if (mounted) _snack('✓ Report sent to police  •  Ref: ${decoded['caseNumber']}');
-      } else {
-        throw Exception(decoded['error'] ?? 'Report failed (HTTP ${res.statusCode})');
+      HapticFeedback.heavyImpact();
+      if (mounted) {
+        _snack('✓ Report submitted  •  Ref: ${decoded['caseNumber']}  •  Pending approval');
       }
     } catch (e) {
-      if (mounted) _snack('Report failed: ${e.toString().replaceFirst('Exception: ', '')}');
+      // e.g. "Already reported by you (Case FT-…, pending approval)."
+      if (mounted) _snack(ftErr(e));
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
     }
@@ -1050,30 +1094,30 @@ class _CriminalSketchScreenState extends State<CriminalSketchScreen>
     } catch (e) { _snack('Share failed: $e'); }
   }
 
-Future<void> _download() async {
-  if (!(await Permission.storage.request()).isGranted) {
-    _snack('Permission denied');
-    return;
+  Future<void> _download() async {
+    if (!(await Permission.storage.request()).isGranted) {
+      _snack('Permission denied');
+      return;
+    }
+    try {
+      final dir = await getExternalStorageDirectory();
+      // ✅ Use the same FaceTrace folder as HomeScreen
+      final folder = Directory('${dir?.path}/FaceTrace');
+      if (!await folder.exists()) await folder.create(recursive: true);
+      final fname = 'sketch_${DateTime.now().millisecondsSinceEpoch}.png';
+      await _screenshotCtrl.captureAndSave(
+        folder.path,
+        delay: const Duration(milliseconds: 100),
+        fileName: fname,
+        pixelRatio: 3,
+      );
+      // ✅ Notify ArtsScreen just like HomeScreen does
+      HomeScreenStateManager.notifyImageSaved();
+      _snack('✓ High-res sketch saved to FaceTrace folder');
+    } catch (e) {
+      _snack('Download failed: $e');
+    }
   }
-  try {
-    final dir = await getExternalStorageDirectory();
-    // ✅ Use the same FaceTrace folder as HomeScreen
-    final folder = Directory('${dir?.path}/FaceTrace');
-    if (!await folder.exists()) await folder.create(recursive: true);
-    final fname = 'sketch_${DateTime.now().millisecondsSinceEpoch}.png';
-    await _screenshotCtrl.captureAndSave(
-      folder.path,
-      delay: const Duration(milliseconds: 100),
-      fileName: fname,
-      pixelRatio: 3,
-    );
-    // ✅ Notify ArtsScreen just like HomeScreen does
-    HomeScreenStateManager.notifyImageSaved();
-    _snack('✓ High-res sketch saved to FaceTrace folder');
-  } catch (e) {
-    _snack('Download failed: $e');
-  }
-}
 
   void _resetAll() {
     HapticFeedback.mediumImpact();
@@ -1081,6 +1125,7 @@ Future<void> _download() async {
     setState(() {
       _descCtrl.clear(); _promptCtrl.clear();
       _imageUrl = null; _errorMsg = null; _isGenerating = false; _progress = 0;
+      _matches = []; _sameCount = 1;
       _gender = _ageGroup = _build = _complexion = _hairColor = _hairStyle = null;
       _ethnicity = _expression = _glasses = _headCovering = null;
       for (final o in _faceOptions) o.selected = null;
@@ -1186,8 +1231,11 @@ Future<void> _download() async {
               const Text('LIVE', style: TextStyle(color: _C.green, fontSize: 8,
                   fontWeight: FontWeight.w800, letterSpacing: 1.5)),
             ]),
-            const Text('AI FORENSIC COMPOSITE SYSTEM',
-                style: TextStyle(color: _C.textMuted, fontSize: 9, letterSpacing: 1.5)),
+            Text(
+                FtSession.name.isEmpty
+                    ? 'AI FORENSIC COMPOSITE SYSTEM'
+                    : 'AI FORENSIC COMPOSITE  •  @${FtSession.name}',
+                style: const TextStyle(color: _C.textMuted, fontSize: 9, letterSpacing: 1.5)),
           ])),
           GestureDetector(
             onTap: _imageUrl != null || _descCtrl.text.isNotEmpty ? _showResetDialog : null,
@@ -1769,7 +1817,9 @@ Future<void> _download() async {
         const SizedBox(width: 8),
         _badge(Icons.security_rounded, 'Forensic', _C.amber),
       ]),
-      const SizedBox(height: 14),
+      const SizedBox(height: 12),
+      _buildMatchSection(),
+      const SizedBox(height: 4),
       Row(children: [
         Expanded(child: _resultBtn(Icons.download_rounded, 'Download', 'ڈاؤن لوڈ',
             _C.blueGrad, _download)),
@@ -1786,7 +1836,62 @@ Future<void> _download() async {
     ]),
   );
 
-  // ── Submit Report button (e-mails the sketch to the police inbox) ───────────
+  // ── Match result: grouped-sketch notice + matched record details ────────────
+  Widget _buildMatchSection() {
+    final alreadyReported = _matches.any((m) => m['mine'] == true);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      if (_sameCount > 1)
+        Container(
+          width: double.infinity,
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+              color: _C.blue.withOpacity(0.08),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: _C.blue.withOpacity(0.35))),
+          child: Row(children: [
+            const Icon(Icons.layers_rounded, color: _C.blue, size: 16),
+            const SizedBox(width: 8),
+            Expanded(child: Text(
+              'Same sketch already saved – grouped ×$_sameCount in My Sketches.\n'
+              'یہی خاکہ پہلے سے محفوظ ہے',
+              style: const TextStyle(color: _C.blue, fontSize: 11, height: 1.5,
+                  fontWeight: FontWeight.w600))),
+          ]),
+        ),
+      if (_matches.isNotEmpty) ...[
+        FtMatchAlert(matches: _matches, sketchImageUrl: _imageUrl),
+        if (alreadyReported)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+                color: _C.cyan.withOpacity(0.08),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: _C.cyan.withOpacity(0.35))),
+            child: const Text(
+              'This sketch matches a report you already submitted.\n'
+              'یہ خاکہ آپ کی جمع کروائی گئی رپورٹ سے مل رہا ہے',
+              style: TextStyle(color: _C.cyan, fontSize: 11, height: 1.5,
+                  fontWeight: FontWeight.w600)),
+          ),
+      ] else
+        Container(
+          width: double.infinity,
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+              color: _C.green.withOpacity(0.06),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: _C.green.withOpacity(0.3))),
+          child: const Text('No similar record found.  /  کوئی مماثل ریکارڈ نہیں ملا',
+              style: TextStyle(color: _C.green, fontSize: 11, fontWeight: FontWeight.w600)),
+        ),
+    ]);
+  }
+
+  // ── Submit Report button (saved as pending, then e-mailed) ──────────────────
   Widget _buildSubmitReportBtn() => GestureDetector(
     onTap: _isSubmitting ? null : _submitReport,
     child: Container(
@@ -1891,9 +1996,10 @@ Future<void> _download() async {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-//  REPORT SHEET  –  reporter details form shown before the report is e-mailed
-//  Pops with a Map<String,String> (name, contact, station, caseNo, notes)
-//  or null when cancelled.
+//  REPORT SHEET  –  details form shown before the report is saved + e-mailed
+//  The logged-in username is added automatically (no name field).
+//  Pops with a Map<String,String> (contact, station, caseNo, notes,
+//  crimeScene, crimeType, crimeDetails) or null when cancelled.
 // ═══════════════════════════════════════════════════════════════════════════════
 class _ReportSheet extends StatefulWidget {
   const _ReportSheet();
@@ -1901,37 +2007,37 @@ class _ReportSheet extends StatefulWidget {
 }
 
 class _ReportSheetState extends State<_ReportSheet> {
-  final _name    = TextEditingController();
-  final _contact = TextEditingController();
-  final _station = TextEditingController();
-  final _caseNo  = TextEditingController();
-  final _notes   = TextEditingController();
-  String? _error;
+  final _contact      = TextEditingController();
+  final _station      = TextEditingController();
+  final _caseNo       = TextEditingController();
+  final _crimeScene   = TextEditingController();
+  final _crimeType    = TextEditingController();
+  final _crimeDetails = TextEditingController();
+  final _notes        = TextEditingController();
 
   @override
   void dispose() {
-    _name.dispose(); _contact.dispose(); _station.dispose();
-    _caseNo.dispose(); _notes.dispose();
+    _contact.dispose(); _station.dispose(); _caseNo.dispose();
+    _crimeScene.dispose(); _crimeType.dispose(); _crimeDetails.dispose();
+    _notes.dispose();
     super.dispose();
   }
 
   void _send() {
-    if (_name.text.trim().isEmpty) {
-      setState(() => _error = 'Reporter name is required  /  نام درج کرنا ضروری ہے');
-      return;
-    }
     HapticFeedback.mediumImpact();
     Navigator.pop(context, <String, String>{
-      'name':    _name.text.trim(),
-      'contact': _contact.text.trim(),
-      'station': _station.text.trim(),
-      'caseNo':  _caseNo.text.trim(),
-      'notes':   _notes.text.trim(),
+      'contact':      _contact.text.trim(),
+      'station':      _station.text.trim(),
+      'caseNo':       _caseNo.text.trim(),
+      'crimeScene':   _crimeScene.text.trim(),
+      'crimeType':    _crimeType.text.trim(),
+      'crimeDetails': _crimeDetails.text.trim(),
+      'notes':        _notes.text.trim(),
     });
   }
 
   Widget _field(TextEditingController ctrl, String label, String urdu, IconData icon,
-      {int maxLines = 1, TextInputType? keyboard, bool required = false}) =>
+      {int maxLines = 1, TextInputType? keyboard}) =>
     Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
@@ -1943,7 +2049,7 @@ class _ReportSheetState extends State<_ReportSheet> {
         Row(children: [
           Icon(icon, color: _C.blue, size: 12),
           const SizedBox(width: 6),
-          Text(required ? '$label *' : label,
+          Text(label,
               style: const TextStyle(color: _C.textSecondary, fontSize: 10, fontWeight: FontWeight.w700)),
           const SizedBox(width: 6),
           Text(urdu, style: const TextStyle(color: _C.textMuted, fontSize: 9)),
@@ -1951,7 +2057,6 @@ class _ReportSheetState extends State<_ReportSheet> {
         TextField(
           controller: ctrl, maxLines: maxLines, keyboardType: keyboard,
           cursorColor: _C.blue,
-          onChanged: (_) { if (_error != null) setState(() => _error = null); },
           style: const TextStyle(color: _C.textPrimary, fontSize: 13),
           decoration: const InputDecoration(
             border: InputBorder.none, isDense: true,
@@ -1966,6 +2071,7 @@ class _ReportSheetState extends State<_ReportSheet> {
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
       child: Container(
+        constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.92),
         decoration: const BoxDecoration(
           color: _C.surface,
           borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
@@ -1993,27 +2099,38 @@ class _ReportSheetState extends State<_ReportSheet> {
                   Text('پولیس کو رپورٹ بھیجیں', style: _C.tsUrdu),
                 ])),
               ]),
-              const SizedBox(height: 6),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: _C.cyan.withOpacity(0.08), borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: _C.cyan.withOpacity(0.3))),
+                child: Row(children: [
+                  const Icon(Icons.person_rounded, color: _C.cyan, size: 14),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(
+                    FtSession.name.isEmpty
+                        ? 'Submitting with your account'
+                        : 'Submitting as @${FtSession.name}',
+                    style: const TextStyle(color: _C.cyan, fontSize: 12, fontWeight: FontWeight.w700))),
+                ]),
+              ),
+              const SizedBox(height: 8),
               const Text(
-                'The sketch image and all details will be e-mailed so the police station can add them to their record.',
+                'The sketch and details are saved under your account and e-mailed to the police. '
+                'It appears in Records after approval.',
                 style: TextStyle(color: _C.textMuted, fontSize: 11, height: 1.5)),
               const SizedBox(height: 16),
-              _field(_name, 'Reporter name', 'آپ کا نام', Icons.person_rounded, required: true),
-              _field(_contact, 'Phone or e-mail', 'فون یا ای میل', Icons.call_rounded,
+              _field(_contact, 'Phone or e-mail (optional)', 'فون یا ای میل', Icons.call_rounded,
                   keyboard: TextInputType.emailAddress),
               _field(_station, 'Police station / location', 'تھانہ / مقام', Icons.location_on_rounded),
               _field(_caseNo, 'Existing FIR / case no. (optional)', 'ایف آئی آر نمبر', Icons.badge_rounded),
+              _field(_crimeScene, 'Crime scene / place (optional)', 'جائے وقوعہ', Icons.place_rounded),
+              _field(_crimeType, 'Crime type (optional)', 'جرم کی قسم', Icons.gavel_rounded),
+              _field(_crimeDetails, 'What happened (optional)', 'واقعے کی تفصیل', Icons.description_rounded,
+                  maxLines: 3),
               _field(_notes, 'Notes for police (optional)', 'پولیس کے لیے نوٹس', Icons.notes_rounded,
                   maxLines: 3),
-              if (_error != null) Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Row(children: [
-                  const Icon(Icons.error_outline_rounded, color: _C.red, size: 14),
-                  const SizedBox(width: 6),
-                  Expanded(child: Text(_error!,
-                      style: const TextStyle(color: _C.red, fontSize: 11))),
-                ]),
-              ),
               Row(children: [
                 Expanded(child: GestureDetector(
                   onTap: () => Navigator.pop(context),
