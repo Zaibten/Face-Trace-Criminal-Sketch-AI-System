@@ -412,7 +412,6 @@ app.get('/home', requireAuth, wrap(async (req, res) => {
   ${card('amber', 'fa-pencil-ruler', totalSketches, 'Saved Sketches')}
   ${card('teal', 'fa-bullseye', matchedSketches, 'Matched Sketches')}
   ${card('amber', 'fa-inbox', pendingReq, 'Pending Requests')}
-  ${card('purple', 'fa-brain', basicCount + advanceCount, 'Quizzes Done')}
 </div>
 <div class="charts-grid">
   <div class="card"><div class="card-header"><div class="card-title"><i class="fas fa-chart-bar"></i>Overview</div></div><div class="card-body"><canvas id="barChart" height="220"></canvas></div></div>
